@@ -1392,6 +1392,32 @@ bitflags::bitflags! {
     }
 }
 
+pub struct Thread {
+    messages: Messages,
+}
+
+impl Thread {
+    fn new(root: OwnedEventId) -> Self {
+        Self {
+            messages: Messages::new(ReceiptThread::Thread(root)),
+        }
+    }
+}
+
+impl Deref for Thread {
+    type Target = Messages;
+
+    fn deref(&self) -> &Self::Target {
+        &self.messages
+    }
+}
+
+impl DerefMut for Thread {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.messages
+    }
+}
+
 /// Information about room's the user's joined.
 pub struct RoomInfo {
     /// The display name for this room.
@@ -1426,7 +1452,7 @@ pub struct RoomInfo {
     pub unloaded_unstable_polls: HashMap<OwnedEventId, UnloadedUnstablePoll>,
 
     /// A map of message identifiers to thread replies.
-    threads: HashMap<OwnedEventId, Messages>,
+    threads: HashMap<OwnedEventId, Thread>,
 
     /// Whether the scrollback for this room is currently being fetched.
     pub fetching: bool,
@@ -1494,22 +1520,26 @@ impl Default for RoomInfo {
 }
 
 impl RoomInfo {
-    pub fn get_thread(&self, root: Option<&EventId>) -> Option<&Messages> {
-        if let Some(thread_root) = root {
-            self.threads.get(thread_root)
+    pub fn get_messages(&self, thread_root: Option<&EventId>) -> Option<&Messages> {
+        if let Some(thread_root) = thread_root {
+            self.threads.get(thread_root).map(Deref::deref)
         } else {
             Some(&self.messages)
         }
     }
 
-    pub fn get_thread_mut(&mut self, root: Option<OwnedEventId>) -> &mut Messages {
-        if let Some(thread_root) = root {
+    pub fn get_messages_mut(&mut self, thread_root: Option<OwnedEventId>) -> &mut Messages {
+        if let Some(thread_root) = thread_root {
             self.threads
                 .entry(thread_root.clone())
-                .or_insert_with(|| Messages::thread(thread_root))
+                .or_insert_with(|| Thread::new(thread_root))
         } else {
             &mut self.messages
         }
+    }
+
+    pub fn get_thread(&self, root: &EventId) -> Option<&Thread> {
+        self.threads.get(root)
     }
 
     /// Get the event for the last message in a thread (or the thread root if there are no
@@ -1641,7 +1671,7 @@ impl RoomInfo {
         let key = loc.to_message_key()?;
         let root = loc.to_thread_root();
 
-        self.get_thread(root)?.get(key)
+        self.get_messages(root)?.get(key)
     }
 
     /// Get an event for an identifier as mutable.
@@ -1651,7 +1681,7 @@ impl RoomInfo {
         let key = loc.to_message_key()?;
         let root = loc.to_thread_root();
 
-        self.get_thread_mut(root.map(ToOwned::to_owned)).get_mut(key)
+        self.get_messages_mut(root.map(ToOwned::to_owned)).get_mut(key)
     }
 
     /// Map an event identifier to its [`MessageKey`] and thread root.
@@ -1679,7 +1709,7 @@ impl RoomInfo {
     pub fn get_message(&self, message_id: &MessageId) -> Option<&Message> {
         let (root, key) = self.get_message_thread_key(message_id)?;
 
-        self.get_thread(root)?.get(key)
+        self.get_messages(root)?.get(key)
     }
 
     /// Get an event for an identifier as mutable.
@@ -1689,7 +1719,7 @@ impl RoomInfo {
         let root = root.map(ToOwned::to_owned);
         let key = key.to_owned();
 
-        self.get_thread_mut(root).get_mut(&key)
+        self.get_messages_mut(root).get_mut(&key)
     }
 
     pub fn redact(&mut self, ev: OriginalSyncRoomRedactionEvent) {
@@ -1703,7 +1733,7 @@ impl RoomInfo {
                 let edit_key = edit_key.clone();
                 let msg_loc = self.keys.get(msg_event_id).cloned();
                 if let Some(EventLocation::Message(thread, msg_key)) = msg_loc {
-                    if let Some(msg) = self.get_thread_mut(thread).get_mut(&msg_key) {
+                    if let Some(msg) = self.get_messages_mut(thread).get_mut(&msg_key) {
                         msg.remove_edit(&edit_key);
                     }
                 } else {
@@ -1767,7 +1797,7 @@ impl RoomInfo {
         let loc = EventLocation::Message(thread_root.clone(), key.clone());
         self.keys.insert(event_id.clone(), loc);
 
-        let thread = self.get_thread_mut(thread_root);
+        let thread = self.get_messages_mut(thread_root);
         thread.insert_message(key, message);
         self.set_implicit_receipt(sender, event_id);
     }
@@ -1820,7 +1850,7 @@ impl RoomInfo {
             MessageLikeEvent::Original(OriginalMessageLikeEvent {
                 content:
                     StickerEventContent {
-                        relates_to: Some(Relation::Thread(Thread { event_id, .. })),
+                        relates_to: Some(Relation::Thread(ThreadRelation { event_id, .. })),
                         ..
                     },
                 ..
@@ -1895,7 +1925,7 @@ impl RoomInfo {
                     }
                 } else {
                     let thread_root = match &ev.content.relates_to {
-                        Some(Relation::Thread(Thread { event_id, .. })) => {
+                        Some(Relation::Thread(ThreadRelation { event_id, .. })) => {
                             Some(event_id.to_owned())
                         },
                         _ => None,
@@ -1935,8 +1965,9 @@ impl RoomInfo {
                 match ev.content {
                     UnstablePollStartEventContent::New(content) => {
                         let thread_root = match &content.relates_to {
-                            Some(RelationWithoutReplacement::Thread(Thread {
-                                event_id, ..
+                            Some(RelationWithoutReplacement::Thread(ThreadRelation {
+                                event_id,
+                                ..
                             })) => Some(event_id.to_owned()),
                             _ => None,
                         };
@@ -2054,7 +2085,7 @@ impl RoomInfo {
 
         if let Some(EventLocation::Message(thread, key)) = msg_loc {
             // The edited message is already loaded in cache
-            let Some(msg) = self.get_thread_mut(thread).get_mut(&key) else {
+            let Some(msg) = self.get_messages_mut(thread).get_mut(&key) else {
                 return;
             };
             msg.insert_edit(edit_key.clone(), replacement.new_content);
@@ -2084,13 +2115,14 @@ impl RoomInfo {
     pub fn insert_encrypted(&mut self, msg: RoomEncryptedEvent) {
         let event_id = msg.event_id().to_owned();
 
-        let thread_root = if let Some(EncryptedRelation::Thread(Thread { event_id, .. })) =
-            msg.as_original().and_then(|ev| ev.content.relates_to.as_ref())
-        {
-            Some(event_id.to_owned())
-        } else {
-            None
-        };
+        let thread_root =
+            if let Some(EncryptedRelation::Thread(ThreadRelation { event_id, .. })) =
+                msg.as_original().and_then(|ev| ev.content.relates_to.as_ref())
+            {
+                Some(event_id.to_owned())
+            } else {
+                None
+            };
 
         self.insert_msglike(event_id, thread_root, msg.into());
     }
@@ -2109,7 +2141,7 @@ impl RoomInfo {
                 self.insert_edit(ev, repl, settings, previews);
                 return;
             },
-            Some(Relation::Thread(Thread { event_id, .. })) => Some(event_id.to_owned()),
+            Some(Relation::Thread(ThreadRelation { event_id, .. })) => Some(event_id.to_owned()),
             _ => None,
         };
         let mut message: Message = ev.into();
@@ -2264,8 +2296,8 @@ impl RoomInfo {
         let user_id = &settings.user_id;
 
         let messages = match &thread {
-            ReceiptThread::Main => self.get_thread(None),
-            ReceiptThread::Thread(root) => self.get_thread(Some(root)),
+            ReceiptThread::Main => self.get_messages(None),
+            ReceiptThread::Thread(root) => self.get_messages(Some(root)),
             _ => None,
         };
 

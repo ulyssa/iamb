@@ -991,7 +991,9 @@ fn insert_local_echo(
                     // XXX: Show echo on edited message
                     return Ok(());
                 },
-                Some(Relation::Thread(Thread { event_id, .. })) => Some(event_id.to_owned()),
+                Some(Relation::Thread(ThreadRelation { event_id, .. })) => {
+                    Some(event_id.to_owned())
+                },
                 _ => None,
             };
 
@@ -1003,7 +1005,7 @@ fn insert_local_echo(
             info.echo_keys
                 .insert(transaction_id, EchoLocation::Message(thread.clone(), key.clone()));
 
-            let thread = info.get_thread_mut(thread);
+            let thread = info.get_messages_mut(thread);
             thread.insert(key, msg);
         },
         LocalEchoContent::Redaction { .. } => {
@@ -1058,7 +1060,7 @@ async fn subscribe_sendqueue_forever(client: &Client, store: &AsyncProgramStore)
                     continue;
                 };
 
-                let Some(msg) = info.get_thread_mut(thread).get_mut(&key) else {
+                let Some(msg) = info.get_messages_mut(thread).get_mut(&key) else {
                     tracing::debug!(?transaction_id, "replaced local echo not found");
                     continue;
                 };
@@ -1084,7 +1086,7 @@ async fn subscribe_sendqueue_forever(client: &Client, store: &AsyncProgramStore)
                     let location = std::mem::replace(location, EchoLocation::Replaced(event_id));
 
                     if let EchoLocation::Message(thread, key) = location {
-                        info.get_thread_mut(thread).remove(&key);
+                        info.get_messages_mut(thread).remove(&key);
                     }
                 }
             },
