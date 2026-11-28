@@ -304,16 +304,18 @@ async fn is_visible_room(store: &AsyncProgramStore, room_id: &RoomId) -> bool {
     is_focused(&locked) && is_open(&mut locked, room_id)
 }
 
-async fn parse_reaction_notification(
+async fn format_reaction_notification(
+    msg: &Message,
     event: OriginalSyncMessageLikeEvent<ReactionEventContent>,
     room: MatrixRoom,
-    store: &AsyncProgramStore,
+    info: &RoomInfo,
+    settings: &ApplicationSettings,
 ) -> IambResult<Option<(String, String)>> {
-    let mut locked = store.lock().await;
-    let ChatStore { rooms, settings, .. } = &mut locked.application;
-    let info = rooms.get_or_default(room.room_id().to_owned());
+    if !(settings.tunables.notifications.reactions_other_users || msg.sender == settings.user_id) {
+        return Ok(None);
+    }
 
-    let sender_name = notifiaction_sender_name(&event.sender, info, &room, settings).await?;
+    let sender_name = notifiction_sender_name(&event.sender, info, &room, settings).await?;
     let summary = event_notification_summary(&sender_name, &room).await?;
 
     let key = event.content.relates_to.key;
@@ -324,25 +326,42 @@ async fn parse_reaction_notification(
         &key
     };
 
-    let owned_msg;
-    let event_id = &event.content.relates_to.event_id;
-    let msg = if let Some(msg) = info.get_event(event_id) {
-        msg
-    } else if let Some(msg) = load_message(&room, event_id).await.map_err(IambError::from)? {
-        owned_msg = msg;
-        &owned_msg
-    } else {
-        return Ok(None);
-    };
-
-    if !(settings.tunables.notifications.reactions_other_users || msg.sender == settings.user_id) {
-        return Ok(None);
-    }
-
     let text = truncate(msg.event.body(), settings.tunables.notifications.reaction_context);
     let body = format!("Reacted {reaction} to: \"{text}\"");
 
     Ok(Some((summary, body)))
+}
+
+async fn parse_reaction_notification(
+    event: OriginalSyncMessageLikeEvent<ReactionEventContent>,
+    room: MatrixRoom,
+    store: &AsyncProgramStore,
+) -> IambResult<Option<(String, String)>> {
+    let mut locked = store.lock().await;
+    let ChatStore { rooms, settings, .. } = &mut locked.application;
+    let info = rooms.get_or_default(room.room_id().to_owned());
+
+    let event_id = &event.content.relates_to.event_id;
+
+    if let Some(msg) = info.get_event(event_id) {
+        return format_reaction_notification(msg, event, room, info, settings).await;
+    }
+
+    // This is a reaction to an event we haven't already loaded, so we're going to need to
+    // load it from the homeserver to actually render the message. Drop the locked store
+    // for now so that we don't block other work if this ends up taking a while (such as if
+    // the homeserver needs to backfill the room to get the event for us).
+    drop(locked);
+
+    let Some(msg) = load_message(&room, event_id).await.map_err(IambError::from)? else {
+        return Ok(None);
+    };
+
+    let mut locked = store.lock().await;
+    let ChatStore { rooms, settings, .. } = &mut locked.application;
+    let info = rooms.get_or_default(room.room_id().to_owned());
+
+    format_reaction_notification(&msg, event, room, info, settings).await
 }
 
 async fn load_message(
@@ -382,7 +401,7 @@ async fn parse_full_notification(
     let ChatStore { rooms, settings, .. } = &mut locked.application;
     let info = rooms.get_or_default(room.room_id().to_owned());
 
-    let sender_name = notifiaction_sender_name(event.sender(), info, &room, settings).await?;
+    let sender_name = notifiction_sender_name(event.sender(), info, &room, settings).await?;
     let summary = event_notification_summary(&sender_name, &room).await?;
     let body = event_notification_body(&event, &sender_name).map(truncate_message);
 
@@ -398,7 +417,7 @@ async fn parse_full_notification(
     return Ok((summary, body, server_ts, mentions));
 }
 
-async fn notifiaction_sender_name<'a>(
+async fn notifiction_sender_name<'a>(
     sender_id: &'a UserId,
     info: &'a RoomInfo,
     room: &MatrixRoom,
