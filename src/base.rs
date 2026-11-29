@@ -721,6 +721,7 @@ pub struct DownloadAction {
 impl PartialEq for DownloadAction {
     fn eq(&self, other: &Self) -> bool {
         self.filename == other.filename &&
+            self.file_target == other.file_target &&
             self.source.unique_key() == other.source.unique_key() &&
             self.flags == other.flags
     }
