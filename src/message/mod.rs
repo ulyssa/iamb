@@ -43,6 +43,7 @@ use crate::preview::ImageStatus;
 use crate::util::{replace_emojis_in_str, space, space_span, take_width_grapheme, wrapped_text};
 
 mod compose;
+pub(crate) mod highlight;
 mod html;
 mod printer;
 mod state;

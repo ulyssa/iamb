@@ -196,6 +196,10 @@ pub fn mock_tunables() -> TunableValues {
         image_preview: assign!(ImagePreview::default().values(), {enabled: false}),
         user_gutter_width: 30,
         tabstop: 4,
+        // Most rendering tests check the exact output, so leave highlighting off unless a test
+        // turns it on.
+        code_highlight: false,
+        code_highlight_theme: "Monokai Extended".into(),
         members_split: Default::default(),
         default_split: Default::default(),
         ssl_verify: true,

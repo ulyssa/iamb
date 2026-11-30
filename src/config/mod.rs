@@ -29,6 +29,7 @@ use serde::de::Visitor;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::base::{SortColumn, SortFieldRoom, SortFieldSpace, SortFieldUser, SortOrder};
+use crate::message::highlight;
 use crate::prelude::*;
 
 pub mod theme;
@@ -213,6 +214,21 @@ where
     // and `.to_string()` then panics. Reject those strings while loading config.
     if StrftimeItems::new(&value).any(|item| matches!(item, Item::Error)) {
         return Err(D::Error::custom(format!("invalid strftime format string: {value:?}")));
+    }
+
+    Ok(Some(value))
+}
+
+fn deserialize_code_highlight_theme<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+
+    if highlight::find_theme(&value).is_none() {
+        let names = highlight::theme_names().collect::<Vec<_>>().join(", ");
+        let msg = format!("unknown code_highlight_theme {value:?}; expected one of: {names}");
+        return Err(D::Error::custom(msg));
     }
 
     Ok(Some(value))
@@ -972,6 +988,8 @@ pub struct TerminalValues {
 #[derive(Clone)]
 pub struct TunableValues {
     pub encryption: EncryptionValues,
+    pub code_highlight: bool,
+    pub code_highlight_theme: String,
     pub default_markup: MarkupFormat,
     pub ignorecase: bool,
     pub log_level: String,
@@ -1040,6 +1058,9 @@ pub struct Tunables {
     /// Subsection for overriding how specific Matrix users are rendered.
     pub users: Option<UserOverrides>,
 
+    pub code_highlight: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_code_highlight_theme")]
+    pub code_highlight_theme: Option<String>,
     pub default_markup: Option<MarkupFormat>,
     pub ignorecase: Option<bool>,
     pub log_level: Option<String>,
@@ -1100,6 +1121,8 @@ impl Tunables {
             // global settings.
             proxy: self.proxy.or(other.proxy),
 
+            code_highlight: self.code_highlight.or(other.code_highlight),
+            code_highlight_theme: self.code_highlight_theme.or(other.code_highlight_theme),
             default_markup: self.default_markup.or(other.default_markup),
             ignorecase: self.ignorecase.or(other.ignorecase),
             log_level: self.log_level.or(other.log_level),
@@ -1161,6 +1184,10 @@ impl Tunables {
             terminal: self.terminal.values(),
             users: self.users.unwrap_or_default(),
 
+            code_highlight: self.code_highlight.unwrap_or(true),
+            code_highlight_theme: self
+                .code_highlight_theme
+                .unwrap_or_else(|| highlight::DEFAULT_THEME.as_name().to_owned()),
             default_markup: self.default_markup.unwrap_or_default(),
             log_level: self.log_level.unwrap_or_else(|| DEFAULT_LOG_LEVEL.to_owned()),
             ignorecase: self.ignorecase.unwrap_or(false),
@@ -1965,6 +1992,37 @@ time_format = "  [%H:%M]"
         let values = settings.values();
         assert_eq!(values.time_format, "  [%H:%M]");
         assert_eq!(values.time_gutter_width, 9);
+    }
+
+    #[test]
+    fn test_parse_tunables_code_highlight() {
+        let values = parse_settings_toml("[settings]
+").unwrap().values();
+        assert!(values.code_highlight);
+        assert_eq!(values.code_highlight_theme, "Monokai Extended");
+
+        let values = parse_settings_toml(
+            r#"
+[settings]
+code_highlight = false
+code_highlight_theme = "nord"
+"#,
+        )
+        .unwrap()
+        .values();
+        assert!(!values.code_highlight);
+        assert_eq!(values.code_highlight_theme, "nord");
+
+        let err = parse_settings_toml(
+            r#"
+[settings]
+code_highlight_theme = "no such theme"
+"#,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("unknown code_highlight_theme"), "{msg}");
+        assert!(msg.contains("Monokai Extended"), "{msg}");
     }
 
     #[test]

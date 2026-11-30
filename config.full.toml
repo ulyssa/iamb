@@ -20,6 +20,8 @@ password_file = "/path/to/password"
 url = "https://matrix-client.matrix.org"
 
 [settings]
+code_highlight = true
+code_highlight_theme = "Monokai Extended"
 # strftime format for the date separator. See
 # https://docs.rs/chrono/latest/chrono/format/strftime/index.html
 # date_format = "%A, %B %d %Y"

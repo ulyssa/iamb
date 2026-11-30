@@ -68,6 +68,11 @@ impl<'a> TextPrinter<'a> {
         self
     }
 
+    /// Whether newlines are treated literally (e.g., inside of `<pre>`).
+    pub fn is_literal(&self) -> bool {
+        self.literal
+    }
+
     /// Set the base style and return the old style.
     pub fn replace_base_style(&mut self, style: Style) -> Style {
         std::mem::replace(&mut self.base_style, style)

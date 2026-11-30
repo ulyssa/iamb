@@ -73,6 +73,7 @@ unicode-width = "0.2"
 url = {version = "2.5.8", features = ["serde"]}
 percent-encoding = "2.3.2"
 xdg = "3.0.0"
+two-face = { version = "0.5.3", default-features = false, features = ["syntect-fancy"] }
 
 [dependencies.comrak]
 version = "0.55.0"
