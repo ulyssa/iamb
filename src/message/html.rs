@@ -19,6 +19,7 @@ use html5ever::{local_name, ns};
 use markup5ever_rcdom::{Handle, NodeData, RcDom};
 use matrix_sdk::OwnedServerName;
 
+#[cfg(feature = "code-highlight")]
 use crate::message::highlight::highlight;
 use crate::message::printer::TextPrinter;
 use crate::prelude::*;
@@ -726,6 +727,7 @@ fn attrs_to_href(attrs: &[Attribute]) -> Option<String> {
 }
 
 /// Get the text of a code block, if it's a single piece of plain text.
+#[cfg(feature = "code-highlight")]
 fn code_text(node: &StyleTreeNode) -> Option<&str> {
     match node {
         StyleTreeNode::Text(s) => Some(s.as_ref()),
@@ -744,6 +746,7 @@ fn code_text(node: &StyleTreeNode) -> Option<&str> {
 /// Returns [None] when highlighting is disabled, the block has no language, the language isn't
 /// recognized, or the block contains more than plain text, in which case it should be printed
 /// normally.
+#[cfg(feature = "code-highlight")]
 fn highlight_code<'a>(
     child: &'a StyleTreeNode,
     lang: Option<&str>,
@@ -757,6 +760,16 @@ fn highlight_code<'a>(
     }
 
     highlight(code_text(child)?, lang?, &tunables.code_highlight_theme)
+}
+
+/// Without the `code-highlight` feature, code blocks are always printed normally.
+#[cfg(not(feature = "code-highlight"))]
+fn highlight_code<'a>(
+    _: &'a StyleTreeNode,
+    _: Option<&str>,
+    _: &TextPrinter<'a>,
+) -> Option<Vec<(Style, &'a str)>> {
+    None
 }
 
 fn attrs_to_language(attrs: &[Attribute]) -> Option<String> {
@@ -1708,11 +1721,13 @@ pub mod tests {
             .collect()
     }
 
+    #[cfg(feature = "code-highlight")]
     fn line_text(line: &Line) -> String {
         line.spans.iter().map(|span| span.content.as_ref()).collect()
     }
 
     #[test]
+    #[cfg(feature = "code-highlight")]
     fn test_pre_tag_highlight() {
         let code_style = mock_settings().theme.messages.code_block;
         let s = concat!(

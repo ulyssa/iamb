@@ -29,6 +29,7 @@ use serde::de::Visitor;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::base::{SortColumn, SortFieldRoom, SortFieldSpace, SortFieldUser, SortOrder};
+#[cfg(feature = "code-highlight")]
 use crate::message::highlight;
 use crate::prelude::*;
 
@@ -219,12 +220,25 @@ where
     Ok(Some(value))
 }
 
+/// The theme used for code blocks when `code_highlight_theme` isn't set.
+#[cfg(feature = "code-highlight")]
+fn default_code_highlight_theme() -> String {
+    highlight::DEFAULT_THEME.as_name().to_owned()
+}
+
+#[cfg(not(feature = "code-highlight"))]
+fn default_code_highlight_theme() -> String {
+    String::new()
+}
+
 fn deserialize_code_highlight_theme<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
     D: Deserializer<'de>,
 {
     let value = String::deserialize(deserializer)?;
 
+    // Without the `code-highlight` feature there are no themes to check against.
+    #[cfg(feature = "code-highlight")]
     if highlight::find_theme(&value).is_none() {
         let names = highlight::theme_names().collect::<Vec<_>>().join(", ");
         let msg = format!("unknown code_highlight_theme {value:?}; expected one of: {names}");
@@ -1187,7 +1201,7 @@ impl Tunables {
             code_highlight: self.code_highlight.unwrap_or(true),
             code_highlight_theme: self
                 .code_highlight_theme
-                .unwrap_or_else(|| highlight::DEFAULT_THEME.as_name().to_owned()),
+                .unwrap_or_else(default_code_highlight_theme),
             default_markup: self.default_markup.unwrap_or_default(),
             log_level: self.log_level.unwrap_or_else(|| DEFAULT_LOG_LEVEL.to_owned()),
             ignorecase: self.ignorecase.unwrap_or(false),
@@ -1995,6 +2009,7 @@ time_format = "  [%H:%M]"
     }
 
     #[test]
+    #[cfg(feature = "code-highlight")]
     fn test_parse_tunables_code_highlight() {
         let values = parse_settings_toml("[settings]
 ").unwrap().values();

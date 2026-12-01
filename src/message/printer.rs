@@ -69,6 +69,7 @@ impl<'a> TextPrinter<'a> {
     }
 
     /// Whether newlines are treated literally (e.g., inside of `<pre>`).
+    #[cfg(feature = "code-highlight")]
     pub fn is_literal(&self) -> bool {
         self.literal
     }
