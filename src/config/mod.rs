@@ -2011,8 +2011,12 @@ time_format = "  [%H:%M]"
     #[test]
     #[cfg(feature = "code-highlight")]
     fn test_parse_tunables_code_highlight() {
-        let values = parse_settings_toml("[settings]
-").unwrap().values();
+        let values = parse_settings_toml(
+            "[settings]
+",
+        )
+        .unwrap()
+        .values();
         assert!(values.code_highlight);
         assert_eq!(values.code_highlight_theme, "Monokai Extended");
 

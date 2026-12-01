@@ -188,10 +188,7 @@ pub fn highlight<'a>(code: &'a str, lang: &str, theme: &str) -> Option<Vec<(Styl
     let theme = find_theme(theme).unwrap_or(DEFAULT_THEME);
     let spans = highlight_cached(code, syntax, theme)?;
 
-    let res = spans
-        .iter()
-        .map(|(style, range)| (*style, &code[range.clone()]))
-        .collect();
+    let res = spans.iter().map(|(style, range)| (*style, &code[range.clone()])).collect();
 
     Some(res)
 }
