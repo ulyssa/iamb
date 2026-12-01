@@ -34,6 +34,11 @@ It's structure and fields are described below.
 .Sh CONFIGURATION
 These options are sections at the top-level of the file.
 .Bl -tag -width Ds
+.It Sy include
+A list of additional toml configs to include. Paths are either absolute or
+relative to the config directory and support shell variable expansion. Configs
+specified later take precedence. If the path is a directory all files ending in
+".toml" are loaded. Transitive includes are not supported.
 .It Sy profiles
 A map of profile names containing per-account information.
 See
@@ -325,6 +330,8 @@ A message must be sent to the room before marking it read.
 .El
 .It Sy read_receipt_display
 Defines whether or not read confirmations are displayed.
+.It Sy reply_on_insert
+If enabled entering insert mode while a message is selected will reply to that message (unless you are already writing another message).
 .It Sy request_timeout
 Defines the maximum time per request in seconds.
 .It Sy room_labels
@@ -348,6 +355,11 @@ Show if this is a regular room, a DM or a space when the current window shows mu
 .It Sy unread
 Show if a non-muted, non-calmed room has unread messages or mentions.
 .El
+.It Sy rooms
+Overrides values for the specified room.
+See
+.Sx "ROOM OVERRIDES"
+for details on the format.
 .It Sy send_on_enter
 If
 .Sy true
@@ -588,6 +600,20 @@ The notification rules are stored server side, loaded once at startup, and are c
 In other words, you can simply change the rules with another client.
 .It Sy sound_hint
 Controls the notification sound name that is passed as a hint to the notification daemon.
+.It Sy reactions
+Whether reactions can trigger notifications.
+Defaults to
+.Dq Sy false .
+.It Sy reaction_context
+How many characters of the reacted to message to show.
+.It Sy reactions_other_users
+Whether to show notifications for reactions to messages that other users have sent.
+By default (false) only reactions to your messages will trigger notifications.
+.It Sy reactions_calmed_rooms
+Whether to notify about reactions in calmed rooms (Room with notify mode
+.Dq mentions
+). Defaults to
+.Dq Sy false .
 .El
 .Ss Example 1: Enable notifications with default options
 .Bd -literal -offset indent
@@ -648,7 +674,7 @@ How to sort the
 .Sy :rooms
 window.
 Defaults to
-.Sy ["favorite",\ "invite",\ "lowpriority",\ "mentions",\ "notifications",\ "joined",\ "space",\ "dm",\ "recent",\ "name"] .
+.Sy ["favorite",\ "invite",\ "lowpriority",\ "mentions",\ "notifications",\ "marked_unread",\ "joined",\ "space",\ "dm",\ "recent",\ "name"] .
 .It Sy chats
 How to sort the
 .Sy :chats
@@ -704,6 +730,8 @@ Put rooms with unread mentions before other rooms.
 Sort rooms by alphabetically ascending room name.
 .It Sy notifications
 Put rooms with unread notifications before other rooms.
+.It Sy marked_unread
+Put rooms that were manually marked as unread before other rooms.
 .It Sy recent
 Sort rooms by most recent message timestamp.
 .It Sy server
@@ -1065,6 +1093,23 @@ state.color = "cyan"
 [theme]
 tabs.title.modifiers = ["~bold", "italic"]
 windows.title.modifiers = ["~bold", "italic"]
+.Ed
+.Sh "ROOM OVERRIDES"
+The
+.Sy settings.rooms
+subsections allows overriding how specific rooms are displayed.
+Overrides are mapped onto Matrix Room IDs, Matrix Room Aliases, or User IDs for DMs.
+They are typically written as inline tables containing the following keys:
+.Bl -tag -width Ds
+.It Sy name
+Change the display name of the room.
+.El
+.Ss Example 1: Override how the iamb rooms appear in the room list
+.Bd -literal -offset indent
+[settings.rooms]
+"#iamb-users:0x.badd.cafe".name = "iamb user discussion"
+"!EpWjxfRMnoLQPCKZei:0x.badd.cafe".name = "iamb developers"
+"@ada:example.com".name = "My DM with Ada Lovelace"
 .Ed
 .Sh "USER OVERRIDES"
 The

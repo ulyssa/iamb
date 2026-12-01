@@ -141,7 +141,7 @@ impl ScrollbackState {
         self.viewctx.dimensions = (area.width as usize, area.height as usize);
     }
 
-    pub fn get_key(&self, info: &mut RoomInfo) -> Option<MessageKey> {
+    pub fn get_key(&self, info: &RoomInfo) -> Option<MessageKey> {
         self.cursor
             .timestamp
             .clone()
@@ -158,26 +158,12 @@ impl ScrollbackState {
         }
     }
 
-    pub fn get_mut<'a>(&mut self, info: &'a mut RoomInfo) -> Option<&'a mut Message> {
-        let thread = self.get_thread_mut(info);
-
-        if let Some(k) = &self.cursor.timestamp {
-            thread.get_mut(k)
-        } else {
-            thread.last_entry().map(|o| o.into_mut())
-        }
-    }
-
     pub fn thread(&self) -> Option<&OwnedEventId> {
         self.thread.as_ref()
     }
 
     pub fn get_thread<'a>(&self, info: &'a RoomInfo) -> Option<&'a Messages> {
         info.get_thread(self.thread.as_deref())
-    }
-
-    pub fn get_thread_mut<'a>(&self, info: &'a mut RoomInfo) -> &'a mut Messages {
-        info.get_thread_mut(self.thread.clone())
     }
 
     pub fn messages<'a>(
@@ -1368,22 +1354,17 @@ impl StatefulWidget for Scrollback<'_> {
         // load image previews
         if settings.tunables.image_preview.enabled {
             for (key, item) in thread.range(&corner_key..).rev() {
-                if let Some(source) = item.image_preview() {
-                    self.store.application.previews.load(
-                        source,
-                        PreviewKind::Message,
-                        &self.store.application.worker,
-                    );
-                }
-                let reply = item
+                let previews = item
                     .reply_to()
                     .or_else(|| item.thread_root())
                     .and_then(|e| info.get_event(&e))
-                    .and_then(|msg| msg.image_preview());
-                if let Some(source) = reply {
+                    .into_iter()
+                    .chain(std::iter::once(item))
+                    .flat_map(|msg| msg.image_previews());
+                for (source, kind) in previews {
                     self.store.application.previews.load(
                         source,
-                        PreviewKind::Message,
+                        kind,
                         &self.store.application.worker,
                     );
                 }
@@ -1391,7 +1372,7 @@ impl StatefulWidget for Scrollback<'_> {
                     for source in info.get_reaction_images(event_id) {
                         self.store.application.previews.load(
                             source,
-                            PreviewKind::Reaction,
+                            PreviewKind::Emoji,
                             &self.store.application.worker,
                         );
                     }
@@ -1571,8 +1552,10 @@ mod tests {
         scrollback.search(prev, 1.into(), &ctx, &mut store).unwrap();
         assert_eq!(scrollback.cursor, MSG2_KEY.clone().into());
         assert_eq!(
-            std::mem::take(&mut store.application.need_load)
-                .into_iter()
+            store
+                .application
+                .need_load
+                .room_needs()
                 .collect::<Vec<(OwnedRoomId, Need)>>()
                 .is_empty(),
             true,
@@ -1582,8 +1565,10 @@ mod tests {
         scrollback.search(prev, 1.into(), &ctx, &mut store).unwrap();
         assert_eq!(scrollback.cursor, MSG2_KEY.clone().into());
         assert_eq!(
-            std::mem::take(&mut store.application.need_load)
-                .into_iter()
+            store
+                .application
+                .need_load
+                .room_needs()
                 .collect::<Vec<(OwnedRoomId, Need)>>(),
             vec![(room_id.clone(), Need {
                 messages: Some(Vec::new()),
@@ -1847,7 +1832,7 @@ mod tests {
         let mut store = mock_store().await;
         store.application.settings.tunables.typing_notice_display = false;
 
-        let user_id = store.application.settings.profile.user_id.clone();
+        let user_id = store.application.settings.user_id.clone();
         store.application.get_room_info(TEST_ROOM1_ID.clone()).set_receipt(
             ReceiptThread::Main,
             user_id,
@@ -1896,7 +1881,7 @@ mod tests {
         // or not it is a private or public receipt that we send to the home server.
         for read_receipt_send in [true, false] {
             let mut store = draw_focused_room(read_receipt_send).await;
-            let user_id = store.application.settings.profile.user_id.clone();
+            let user_id = store.application.settings.user_id.clone();
             let info = store.application.get_room_info(TEST_ROOM1_ID.clone());
 
             let receipt = info

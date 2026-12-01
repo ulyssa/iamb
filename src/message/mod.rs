@@ -19,6 +19,7 @@ use matrix_sdk::ruma::events::room::encrypted::{
     RoomEncryptedEvent,
 };
 use matrix_sdk::ruma::events::room::message::RoomMessageEventContentWithoutRelation;
+use matrix_sdk::ruma::events::room::message::sanitize::remove_plain_reply_fallback;
 use matrix_sdk::ruma::events::room::message::{
     FormattedBody,
     MessageFormat,
@@ -32,7 +33,6 @@ use matrix_sdk::ruma::{OwnedTransactionId, UserId};
 use matrix_sdk::send_queue::SendHandle;
 use modalkit::editing::cursor::Cursor;
 use ratatui::symbols::line::{HORIZONTAL, THICK_VERTICAL};
-use ratatui_image::sliced::SlicedProtocol;
 
 use crate::base::MessageEdits;
 use crate::message::html::{StyleTree, parse_matrix_html};
@@ -54,6 +54,7 @@ pub mod poll;
 pub use self::compose::{text_to_message, text_to_text_message_event_content};
 pub use self::html::TreeGenState;
 
+/// `proto, x, y`
 type ProtocolPreview = (Arc<SlicedProtocol>, u16, u16);
 
 /// The key used for uniquely identifying messages within a room and its threads.
@@ -98,7 +99,9 @@ impl Messages {
     pub fn insert_message(&mut self, key: MessageKey, msg: impl Into<Message>) {
         let mut msg = msg.into();
         if let MessageEvent::Original(ev, edits) = &mut msg.event {
-            strip_reply_fallback(&mut ev.content.msgtype);
+            if has_reply_fallback(ev.content.relates_to.as_ref()) {
+                strip_reply_fallback(&mut ev.content.msgtype);
+            }
             for edit in edits.values_mut() {
                 strip_reply_fallback(&mut edit.msgtype);
             }
@@ -112,6 +115,51 @@ const READ_GUTTER: usize = 5;
 const MIN_MSG_LEN: usize = 30;
 
 const USIZE_TOO_SMALL: bool = usize::BITS < u64::BITS;
+
+/// Macro rule converting a File / Image / Audio / Video to its text content with the shape:
+/// `[Attached <type>: <content>[ (<human readable file size>)]]`
+macro_rules! display_file_name {
+    ( $msgtype:ident, $content:expr ) => {{
+        format!(
+            "[Attached {}: {}{}]",
+            stringify!($msgtype),
+            $content.filename(),
+            $content
+                .info
+                .as_ref()
+                .map(|info| {
+                    info.size
+                        .map(|s| format!(" ({})", format_size(u64::from(s), DECIMAL)))
+                        .unwrap_or_else(String::new)
+                })
+                .unwrap_or_else(String::new)
+        )
+    }};
+}
+
+/// Macro rule extraction the text caption of a File / Image / Audio / Video
+macro_rules! display_file_to_text {
+    ( $msgtype:ident, $content:expr ) => {{
+        if $content
+            .filename
+            .as_ref()
+            .is_none_or(|filename| *filename == $content.body)
+        {
+            return Cow::Borrowed("");
+        }
+        $content.body.as_str()
+    }};
+}
+
+fn content_filename(msgtype: &MessageType) -> Option<String> {
+    match msgtype {
+        MessageType::Audio(content) => Some(display_file_name!(Audio, content)),
+        MessageType::File(content) => Some(display_file_name!(File, content)),
+        MessageType::Image(content) => Some(display_file_name!(Image, content)),
+        MessageType::Video(content) => Some(display_file_name!(Video, content)),
+        _ => None,
+    }
+}
 
 /// Convert the [u64] hash to [usize] as needed.
 fn hash_finish_usize(hasher: DefaultHasher) -> Option<usize> {
@@ -130,15 +178,13 @@ fn hash_message_id(id: &MessageId) -> Option<usize> {
 }
 
 /// Before the image is loaded, already display a placeholder frame of the image size.
-fn placeholder_frame(
-    text: Option<&str>,
-    outer_width: usize,
-    image_preview_size: &Size,
-) -> Option<String> {
+fn placeholder_frame(text: Option<&str>, outer_width: usize, image_preview_size: &Size) -> String {
     let Size { width, height } = image_preview_size;
     let width = usize::min(*width as usize, outer_width);
     if width < 2 || *height < 2 {
-        return None;
+        let mut line = "#".repeat(width);
+        line.push('\n');
+        return line.repeat(*height as usize);
     }
     let mut placeholder = "\u{230c}".to_string();
     placeholder.push_str(&" ".repeat(width - 2));
@@ -157,7 +203,7 @@ fn placeholder_frame(
     placeholder.push('\u{230e}');
     placeholder.push_str(&" ".repeat(width - 2));
     placeholder.push_str("\u{230f}\n");
-    Some(placeholder)
+    placeholder
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Hash)]
@@ -374,18 +420,19 @@ fn redaction_reason_event(ev: SyncRoomRedactionEvent) -> Option<String> {
     ev.content.reason
 }
 
+fn has_reply_fallback(relation: Option<&Relation<RoomMessageEventContentWithoutRelation>>) -> bool {
+    matches!(
+        relation,
+        Some(Relation::Reply(_) | Relation::Thread(Thread { in_reply_to: Some(_), .. }))
+    )
+}
+
 pub fn strip_reply_fallback(msgtype: &mut MessageType) {
     let MessageType::Text(content) = msgtype else {
         return;
     };
 
-    if !content.body.starts_with('>') {
-        return;
-    }
-
-    let new_body = content.body.lines().skip_while(|line| line.starts_with('>')).collect();
-
-    content.body = new_body;
+    content.body = remove_plain_reply_fallback(&content.body).to_owned();
 }
 
 fn content_html(msgtype: &MessageType) -> Option<StyleTree> {
@@ -394,18 +441,39 @@ fn content_html(msgtype: &MessageType) -> Option<StyleTree> {
         MessageType::Emote(content) => content.formatted.as_ref(),
         MessageType::Notice(content) => content.formatted.as_ref(),
 
-        MessageType::Audio(content) => content.formatted.as_ref(),
-        MessageType::File(content) => content.formatted.as_ref(),
-        MessageType::Image(content) => content.formatted.as_ref(),
-        MessageType::Video(content) => content.formatted.as_ref(),
+        MessageType::Audio(content) => content.formatted_caption(),
+        MessageType::File(content) => content.formatted_caption(),
+        MessageType::Video(content) => content.formatted_caption(),
+        MessageType::Image(content) => content.formatted_caption(),
         _ => None,
     };
 
-    if let Some(FormattedBody { format: MessageFormat::Html, body }) = formatted {
+    let mut html = if let Some(FormattedBody { format: MessageFormat::Html, body }) = formatted {
         Some(parse_matrix_html(body.as_str()))
     } else {
         None
+    };
+
+    if let Some(filename) = content_filename(msgtype) {
+        let html = html.get_or_insert_with(|| {
+            let text = body_cow_content(msgtype).into_owned();
+            let text = html::StyleTreeNode::Text(text.into());
+            let text = html::StyleTreeNode::Paragraph(Box::new(text));
+            StyleTree { children: vec![text] }
+        });
+
+        html.children.insert(0, html::StyleTreeNode::Text(filename.into()));
+
+        if let MessageType::Image(content) = msgtype {
+            let src = content.source.clone();
+            html.children.insert(
+                0,
+                html::StyleTreeNode::Image(html::Image::new(src, content.info.as_deref())),
+            );
+        }
     }
+
+    html
 }
 
 #[derive(Clone, Debug)]
@@ -415,7 +483,7 @@ pub enum MessageEvent {
     Original(Box<OriginalRoomMessageEvent>, MessageEdits),
     Redacted(OwnedEventId, Option<String>),
     State(Box<AnySyncStateEvent>),
-    Sticker(Box<OriginalStickerEvent>, MediaSource),
+    Sticker(Box<OriginalStickerEvent>),
     Local(OwnedTransactionId, SendHandle, Box<RoomMessageEventContent>),
     Poll(Box<Poll>),
     UnstablePoll(Box<UnstablePoll>),
@@ -485,10 +553,6 @@ impl MessageEvent {
         }
 
         self.msgtype().and_then(content_html)
-    }
-
-    pub fn filename(&self) -> Option<String> {
-        self.msgtype().and_then(content_filename)
     }
 
     pub fn mentions(&self) -> Option<&Mentions> {
@@ -574,59 +638,6 @@ impl MessageEvent {
             Self::UnstablePoll(poll) => !poll.replacements.is_empty(),
             _ => false,
         }
-    }
-}
-
-/// Macro rule converting a File / Image / Audio / Video to its text content with the shape:
-/// `[Attached <type>: <content>[ (<human readable file size>)]]`
-macro_rules! display_file_name {
-    ( $msgtype:ident, $content:expr ) => {{
-        Some(format!(
-            "[Attached {}: {}{}]",
-            stringify!($msgtype),
-            $content.filename(),
-            $content
-                .info
-                .as_ref()
-                .map(|info| {
-                    info.size
-                        .map(|s| format!(" ({})", format_size(u64::from(s), DECIMAL)))
-                        .unwrap_or_else(String::new)
-                })
-                .unwrap_or_else(String::new)
-        ))
-    }};
-}
-
-/// Macro rule extraction the text caption of a File / Image / Audio / Video
-macro_rules! display_file_to_text {
-    ( $msgtype:ident, $content:expr ) => {{
-        if $content
-            .filename
-            .as_ref()
-            .is_none_or(|filename| *filename == $content.body)
-        {
-            return Cow::Borrowed("");
-        }
-        $content.body.as_str()
-    }};
-}
-
-fn content_filename(msgtype: &MessageType) -> Option<String> {
-    match msgtype {
-        MessageType::Audio(content) => {
-            display_file_name!(Audio, content)
-        },
-        MessageType::File(content) => {
-            display_file_name!(File, content)
-        },
-        MessageType::Image(content) => {
-            display_file_name!(Image, content)
-        },
-        MessageType::Video(content) => {
-            display_file_name!(Video, content)
-        },
-        _ => None,
     }
 }
 
@@ -809,7 +820,8 @@ impl<'a> MessageFormatter<'a> {
                 line.push(time);
 
                 // Show read receipts.
-                let user_char = |user: OwnedUserId| -> Span { settings.get_user_char_span(&user) };
+                let user_char =
+                    |user: OwnedUserId| -> Span { settings.get_user_char_span(&user, self.info) };
 
                 let a = self.read.pop().map(user_char).unwrap_or_else(|| Span::raw(" "));
                 let b = self.read.pop().map(user_char).unwrap_or_else(|| Span::raw(" "));
@@ -862,7 +874,7 @@ impl<'a> MessageFormatter<'a> {
         info: &'a RoomInfo,
         settings: &'a ApplicationSettings,
         previews: &'a PreviewManager,
-    ) -> Option<ProtocolPreview> {
+    ) -> Vec<ProtocolPreview> {
         let reply_style = if settings.tunables.message_user_color {
             style.patch(settings.get_user_color(&msg.sender))
         } else {
@@ -891,12 +903,15 @@ impl<'a> MessageFormatter<'a> {
         );
 
         // Determine the image offset of the reply header, taking into account the formatting
-        let proto = proto.map(|p| {
-            let y_off = text.lines.len() as u16;
-            // Adjust x_off by 2 to account for the vertical line and indent
-            let x_off = self.cols.user_gutter_width(settings) + 2;
-            (p, x_off, y_off)
-        });
+        let proto = proto
+            .into_iter()
+            .map(|(p, x, y)| {
+                let y_off = text.lines.len() as u16;
+                // Adjust x_off by 2 to account for the vertical line and indent
+                let x_off = self.cols.user_gutter_width(settings) + 2;
+                (p, x + x_off, y + y_off)
+            })
+            .collect();
 
         for line in replied.lines.iter_mut() {
             line.spans.insert(0, Span::styled(THICK_VERTICAL, style));
@@ -916,25 +931,28 @@ impl<'a> MessageFormatter<'a> {
         settings: &ApplicationSettings,
         previews: &'a PreviewManager,
     ) -> Vec<ProtocolPreview> {
-        let mut emojis = printer::TextPrinter::new(self.width(), style, self.settings, self.info);
+        let mut emojis = printer::TextPrinter::new(
+            self.width(),
+            style,
+            self.settings,
+            self.info,
+            Some(previews),
+        );
         let mut reactions = 0;
-        let mut protos = Vec::new();
 
         for (key, count, source) in counts {
             if reactions != 0 {
                 emojis.push_str(" ", style);
             }
 
-            let proto = match source
-                .as_ref()
-                .and_then(|source| previews.get(source, PreviewKind::Reaction))
-            {
-                Some(ImageStatus::Loaded(backend)) => Some(Some(backend)),
-                // Use empty space as placeholder
-                Some(ImageStatus::Queued(_)) | Some(ImageStatus::Downloading(_)) => Some(None),
-                // Fall back to text
-                None | Some(ImageStatus::Error(_)) => None,
-            };
+            let proto =
+                match source.as_ref().and_then(|source| previews.get(source, PreviewKind::Emoji)) {
+                    Some(ImageStatus::Loaded(backend)) => Some(Some(backend)),
+                    // Use empty space as placeholder
+                    Some(ImageStatus::Queued(_)) | Some(ImageStatus::Downloading(_)) => Some(None),
+                    // Fall back to text
+                    None | Some(ImageStatus::Error(_)) => None,
+                };
 
             let name = if proto.is_some() {
                 "  "
@@ -958,15 +976,10 @@ impl<'a> MessageFormatter<'a> {
 
             emojis.push_str("[", style);
             if let Some(Some(proto)) = proto {
-                let proto = Arc::clone(proto);
-
-                let (x, y) = emojis.cursor_pos();
-                let y = (y + text.lines.len()) as u16;
-                let x = x as u16 + self.cols.user_gutter_width(settings);
-
-                protos.push((proto, x, y));
+                emojis.push_emoji(proto, style);
+            } else {
+                emojis.push_str(name, style);
             }
-            emojis.push_str(name, style);
             emojis.push_str(" ", style);
             emojis.push_span_nobreak(Span::styled(count.len().to_string(), style));
             emojis.push_str("]", style);
@@ -975,10 +988,17 @@ impl<'a> MessageFormatter<'a> {
         }
 
         if reactions > 0 {
-            self.push_text(emojis.finish(), style, text);
-        }
+            let (txt, protos) = emojis.finish();
 
-        protos
+            let x_off = self.cols.user_gutter_width(settings);
+            let y_off = text.lines.len() as u16;
+
+            self.push_text(txt, style, text);
+
+            protos.into_iter().map(|(p, x, y)| (p, x + x_off, y + y_off)).collect()
+        } else {
+            vec![]
+        }
     }
 
     fn push_thread_reply_count(&mut self, len: usize, text: &mut Text<'a>, style: Style) {
@@ -989,7 +1009,8 @@ impl<'a> MessageFormatter<'a> {
         // If we have threaded replies to this message, show how many.
         let plural = len != 1;
         let mut threaded =
-            printer::TextPrinter::new(self.width(), style, self.settings, self.info).literal(true);
+            printer::TextPrinter::new(self.width(), style, self.settings, self.info, None)
+                .literal(true);
         let len = Span::styled(len.to_string(), style.add_modifier(StyleModifier::BOLD));
         threaded.push_str(" \u{2937} ", style);
         threaded.push_span_nobreak(len);
@@ -999,7 +1020,7 @@ impl<'a> MessageFormatter<'a> {
             threaded.push_str(" reply in thread", style);
         }
 
-        self.push_text(threaded.finish(), style, text);
+        self.push_text(threaded.finish().0, style, text);
     }
 }
 
@@ -1007,7 +1028,6 @@ pub struct Message {
     pub event: MessageEvent,
     pub sender: OwnedUserId,
     pub timestamp: MessageTimeStamp,
-    pub downloaded: bool,
     pub html: Option<StyleTree>,
 }
 
@@ -1026,9 +1046,8 @@ fn is_after_read_marker(prev: Option<&Message>, marker: Option<&OwnedEventId>) -
 impl Message {
     pub fn new(event: MessageEvent, sender: OwnedUserId, timestamp: MessageTimeStamp) -> Self {
         let html = event.html();
-        let downloaded = false;
 
-        Message { event, sender, timestamp, downloaded, html }
+        Message { event, sender, timestamp, html }
     }
 
     pub fn reply_to(&self) -> Option<OwnedEventId> {
@@ -1090,15 +1109,11 @@ impl Message {
         }
     }
 
-    pub fn image_preview(&self) -> Option<&MediaSource> {
-        if let Some(MessageType::Image(c)) = self.event.msgtype() {
-            return Some(&c.source);
-        }
-
-        match &self.event {
-            MessageEvent::Sticker(_, source) => Some(source),
-
-            _ => None,
+    pub fn image_previews(&self) -> Vec<(&MediaSource, PreviewKind)> {
+        if let Some(html) = &self.html {
+            html.image_previews()
+        } else {
+            vec![]
         }
     }
 
@@ -1142,7 +1157,7 @@ impl Message {
         let marker = info
             .user_receipts
             .get(&self.receipt_thread(info))
-            .and_then(|receipts| receipts.get(&settings.profile.user_id));
+            .and_then(|receipts| receipts.get(&settings.user_id));
 
         is_after_read_marker(prev, marker)
     }
@@ -1210,7 +1225,7 @@ impl Message {
                     let unthreaded = info.read_event_users(ReceiptThread::Unthreaded, event_id);
                     threaded
                         .chain(unthreaded)
-                        .filter(|user_id| **user_id != settings.profile.user_id)
+                        .filter(|user_id| **user_id != settings.user_id)
                         .map(|user_id| user_id.to_owned())
                         .collect()
                 })
@@ -1312,10 +1327,7 @@ impl Message {
         if let Some(r) = reply {
             if let Some(r) = r {
                 // Format the reply header, push it into the `Text` buffer, and get any image.
-                let proto_reply = fmt.push_in_reply(r, style, &mut text, info, settings, previews);
-                if let Some(proto) = proto_reply {
-                    protos.push(proto)
-                }
+                protos = fmt.push_in_reply(r, style, &mut text, info, settings, previews);
             } else {
                 fmt.push_spans(
                     Line::from(vec![
@@ -1334,13 +1346,16 @@ impl Message {
         let (msg, proto) = self.show_msg(width, style, settings, previews, info);
 
         // Given our text so far, determine the image offset.
-        if let Some(p) = proto {
+        {
             let y_off = text.lines.len() as u16;
             let x_off = fmt.cols.user_gutter_width(settings);
 
             // Account for extra lines printed before the message;
             let y_off = y_off + fmt.message_start_line();
-            protos.push((p, x_off, y_off));
+
+            for (p, x, y) in proto {
+                protos.push((p, x + x_off, y + y_off));
+            }
         }
 
         fmt.push_text(msg, style, &mut text);
@@ -1402,44 +1417,16 @@ impl Message {
         settings: &'a ApplicationSettings,
         previews: &'a PreviewManager,
         info: &'a RoomInfo,
-    ) -> (Text<'a>, Option<Arc<SlicedProtocol>>) {
-        let mut proto = None;
-        let placeholder = match self
-            .image_preview()
-            .and_then(|source| previews.get(source, PreviewKind::Message))
-        {
-            None => None,
-            Some(ImageStatus::Queued(image_preview_size)) => {
-                placeholder_frame(Some("Queued..."), width, image_preview_size)
-            },
-            Some(ImageStatus::Downloading(image_preview_size)) => {
-                placeholder_frame(Some("Downloading..."), width, image_preview_size)
-            },
-            Some(ImageStatus::Loaded(backend)) => {
-                proto = Some(Arc::clone(backend));
-                placeholder_frame(None, width, &backend.size())
-            },
-            Some(ImageStatus::Error(err)) => Some(format!("[Image error: {err}]\n")),
-        };
+    ) -> (Text<'a>, Vec<ProtocolPreview>) {
+        let mut protos = vec![];
 
-        let mut text = if let Some(placeholder) = placeholder {
-            wrapped_text(placeholder, width, style)
-        } else {
-            Default::default()
-        };
-
-        if let Some(mut filename) = self.event.filename() {
-            if self.downloaded {
-                filename.push_str(" \u{2705}");
-            }
-
-            text += wrapped_text(filename, width, style);
-        }
-
+        let mut text = Default::default();
         if let Some(html) = &self.html &&
             settings.tunables.message_formatted_display
         {
-            text += html.to_text(width, style, settings, info);
+            let (t, p) = html.render(width, style, settings, info, previews);
+            text += t;
+            protos = p;
         } else {
             let mut msg = self.event.body();
             if settings.tunables.message_shortcode_display {
@@ -1448,7 +1435,7 @@ impl Message {
             text += wrapped_text(msg, width, style);
         };
 
-        (text, proto)
+        (text, protos)
     }
 
     fn sender_span<'a>(
@@ -1456,7 +1443,7 @@ impl Message {
         info: &'a RoomInfo,
         settings: &'a ApplicationSettings,
     ) -> Span<'a> {
-        settings.get_user_span(self.sender.as_ref(), info)
+        settings.get_user_span(self.sender.as_ref(), info.display_names.get(&self.sender))
     }
 
     fn show_sender<'a>(
@@ -1499,7 +1486,6 @@ impl Message {
     pub fn redact(&mut self, redaction: SyncRoomRedactionEvent) {
         self.event.redact(redaction);
         self.html = None;
-        self.downloaded = false;
     }
 
     pub fn set_edits(&mut self, new_edits: MessageEdits) {
@@ -1557,7 +1543,7 @@ impl Message {
             links = linkify::LinkFinder::new()
                 .links(&self.event.body())
                 .filter_map(|u| Url::parse(u.as_str()).ok())
-                .scan(TreeGenState { link_num: 0 }, |state, u| {
+                .scan(TreeGenState { link_num: 0, depth: 0 }, |state, u| {
                     state.next_link_char().map(|c| (c, u))
                 })
                 .collect();
@@ -1653,9 +1639,21 @@ impl From<OriginalStickerEvent> for Message {
         let timestamp = event.origin_server_ts.into();
         let user_id = event.sender.clone();
         let source = event.content.source.clone().into();
-        let content = MessageEvent::Sticker(event.into(), source);
 
-        Message::new(content, user_id, timestamp)
+        let html_image =
+            html::StyleTreeNode::Image(html::Image::new(source, Some(&event.content.info)));
+
+        let content = MessageEvent::Sticker(event.into());
+        let mut msg = Message::new(content, user_id, timestamp);
+
+        msg.html = Some(StyleTree {
+            children: vec![
+                html::StyleTreeNode::Text("* sent a sticker:".into()),
+                html_image,
+            ],
+        });
+
+        msg
     }
 }
 
@@ -1691,6 +1689,7 @@ impl Display for Message {
 pub mod tests {
     use super::*;
 
+    use matrix_sdk::ruma::events::relation::Reply;
     use matrix_sdk::ruma::events::room::ImageInfo;
     use matrix_sdk::ruma::events::room::message::{
         AudioInfo,
@@ -1698,6 +1697,7 @@ pub mod tests {
         FileInfo,
         FileMessageEventContent,
         ImageMessageEventContent,
+        TextMessageEventContent,
         VideoInfo,
         VideoMessageEventContent,
     };
@@ -1705,6 +1705,38 @@ pub mod tests {
     use crate::base::EventLocation;
     use crate::config::time_gutter_width;
     use crate::tests::*;
+
+    #[test]
+    fn test_has_reply_fallback() {
+        let root = OwnedEventId::try_from("$root:example.org").unwrap();
+        let target = OwnedEventId::try_from("$target:example.org").unwrap();
+
+        let reply: Relation<RoomMessageEventContentWithoutRelation> =
+            Relation::Reply(Reply::with_event_id(target.clone()));
+        assert!(has_reply_fallback(Some(&reply)));
+
+        let thread_reply: Relation<RoomMessageEventContentWithoutRelation> =
+            Relation::Thread(Thread::reply(root.clone(), target.clone()));
+        assert!(has_reply_fallback(Some(&thread_reply)));
+
+        let thread_fallback: Relation<RoomMessageEventContentWithoutRelation> =
+            Relation::Thread(Thread::plain(root.clone(), target));
+        assert!(has_reply_fallback(Some(&thread_fallback)));
+
+        let thread_without_fallback: Relation<RoomMessageEventContentWithoutRelation> =
+            Relation::Thread(Thread::without_fallback(root));
+        assert!(!has_reply_fallback(Some(&thread_without_fallback)));
+        assert!(!has_reply_fallback(None));
+    }
+
+    #[test]
+    fn test_strip_reply_fallback() {
+        let body = "> <@user:example.org> quoted text\n> more quoted text\n\nreply";
+        let mut msgtype = MessageType::Text(TextMessageEventContent::plain(body));
+
+        strip_reply_fallback(&mut msgtype);
+        assert_eq!(msgtype.body(), "reply");
+    }
 
     #[test]
     fn test_mc_cmp() {
@@ -1813,8 +1845,8 @@ pub mod tests {
 
     #[test]
     fn test_placeholder_frame() {
-        fn pretty_frame_test(str: &str) -> Option<String> {
-            Some(str[1..].to_string())
+        fn pretty_frame_test(str: &str) -> String {
+            str[1..].to_string()
         }
 
         assert_eq!(
@@ -1840,9 +1872,9 @@ pub mod tests {
 "#
             )
         );
-        assert_eq!(placeholder_frame(None, 4, &Size { width: 1, height: 4 }), None);
+        assert_eq!(placeholder_frame(None, 4, &Size { width: 1, height: 4 }), "#\n#\n#\n#\n");
 
-        assert_eq!(placeholder_frame(None, 4, &Size { width: 4, height: 1 }), None);
+        assert_eq!(placeholder_frame(None, 4, &Size { width: 4, height: 1 }), "####\n");
 
         assert_eq!(
             placeholder_frame(Some("OK"), 4, &Size { width: 4, height: 4 }),
@@ -2035,7 +2067,7 @@ pub mod tests {
 
         let prev = mock_message1();
         let msg = mock_message2();
-        let user_id = settings.profile.user_id.clone();
+        let user_id = settings.user_id.clone();
 
         // Without a marker, no trackbar is drawn.
         let text = msg.show(Some(&prev), false, width, &info, &settings, &previews);
@@ -2061,7 +2093,7 @@ pub mod tests {
     fn test_show_trackbar_thread() {
         let settings = mock_settings();
         let mut info = mock_room();
-        let user_id = settings.profile.user_id.clone();
+        let user_id = settings.user_id.clone();
 
         let prev = mock_message1();
         let msg = mock_message2();

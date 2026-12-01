@@ -2,7 +2,6 @@
 //!
 //! The types defined here get used throughout iamb.
 
-use std::collections::hash_map::IntoIter;
 use std::collections::{BTreeSet, HashSet};
 
 use emojis::Emoji;
@@ -15,11 +14,13 @@ use matrix_sdk::ruma::events::poll::unstable_start::{
 use matrix_sdk::ruma::events::reaction::ReactionEvent;
 use matrix_sdk::ruma::events::relation::Replacement;
 use matrix_sdk::ruma::events::room::encrypted::RoomEncryptedEvent;
+use matrix_sdk::ruma::events::room::member::MembershipState;
 use matrix_sdk::ruma::events::room::message::RelationWithoutReplacement;
 use matrix_sdk::ruma::events::room::message::{
     RoomMessageEvent,
     RoomMessageEventContentWithoutRelation,
 };
+use matrix_sdk::ruma::events::room::power_levels::UserPowerLevel;
 use matrix_sdk::ruma::events::room::redaction::{
     OriginalSyncRoomRedactionEvent,
     SyncRoomRedactionEvent,
@@ -49,7 +50,7 @@ use percent_encoding::{NON_ALPHANUMERIC, percent_decode, percent_encode};
 use serde::de::Error as SerdeError;
 use serde::de::Visitor;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 use crate::message::poll::{
     Poll,
@@ -253,6 +254,9 @@ pub enum SortFieldRoom {
     /// Sort rooms by whether they have unread mentions.
     Mentions,
 
+    /// Sort rooms by whether they were marked as unread.
+    MarkedUnread,
+
     /// Sort rooms by the timestamps of their most recent messages.
     Recent,
 
@@ -339,6 +343,7 @@ impl Visitor<'_> for SortRoomVisitor {
             "unread" => SortFieldRoom::Unread,
             "notifications" => SortFieldRoom::Notifications,
             "mentions" => SortFieldRoom::Mentions,
+            "marked_unread" => SortFieldRoom::MarkedUnread,
             "name" => SortFieldRoom::Name,
             "alias" => SortFieldRoom::Alias,
             "dm" => SortFieldRoom::Direct,
@@ -1183,6 +1188,78 @@ struct DisplayNameUsers {
     inactive: HashSet<OwnedUserId>,
 }
 
+/// Information about a user within a specific room.
+#[derive(Clone, Debug)]
+pub struct MemberSummary {
+    /// The member's user identifier.
+    pub user_id: OwnedUserId,
+
+    /// The member's display name in this room, if they have one.
+    pub display_name: Option<String>,
+
+    /// The member's power level in the room.
+    pub power_level: UserPowerLevel,
+
+    /// The member's current room membership (joined/invited/knocked/etc).
+    pub membership: MembershipState,
+}
+
+impl MemberSummary {
+    /// The display name to show for this member, falling back to their localpart.
+    pub fn name(&self) -> &str {
+        self.display_name.as_deref().unwrap_or_else(|| self.user_id.localpart())
+    }
+
+    /// A short description to show for the user's membership state.
+    pub fn membership_label(&self) -> Option<&'static str> {
+        match self.membership {
+            MembershipState::Ban => Some("banned"),
+            MembershipState::Invite => Some("invited"),
+            MembershipState::Knock => Some("wants to join"),
+            MembershipState::Leave => Some("left"),
+            _ => None,
+        }
+    }
+
+    /// Get the member's current state.
+    pub fn membership(&self) -> &MembershipState {
+        &self.membership
+    }
+
+    /// Get the member's power level in the room.
+    pub fn power_level(&self) -> UserPowerLevel {
+        self.power_level
+    }
+
+    /// Get the user identifier.
+    pub fn user_id(&self) -> &UserId {
+        self.user_id.as_ref()
+    }
+
+    /// Whether this member has joined the room.
+    pub fn is_join(&self) -> bool {
+        self.membership == MembershipState::Join
+    }
+
+    /// Whether this member has been invited to the room.
+    pub fn is_invite(&self) -> bool {
+        self.membership == MembershipState::Invite
+    }
+
+    /// Whether this member has knocked on the room.
+    pub fn is_knock(&self) -> bool {
+        self.membership == MembershipState::Knock
+    }
+
+    /// Whether this member should be counted as active in the room.
+    ///
+    /// We show active room members in `:members`, use them for display name disambiguation,
+    /// and so on.
+    pub fn is_active(&self) -> bool {
+        self.is_join() || self.is_invite() || self.is_knock()
+    }
+}
+
 /// Track the display names for users and render any needed disambiguation for
 /// those with overlapping names.
 #[derive(Default)]
@@ -1366,6 +1443,12 @@ pub struct RoomInfo {
     /// The display names for users in this room.
     pub display_names: DisplayNameStore,
 
+    /// Cached information about the members in this room.
+    ///
+    /// Note that this includes members who have left or been banned, so you may need to
+    /// filter out values when iterating over it, depending on the use case.
+    pub memberships: HashMap<OwnedUserId, MemberSummary>,
+
     /// The last time the room was rendered, used to detect if it is currently open.
     pub draw_last: Option<Instant>,
 
@@ -1398,6 +1481,7 @@ impl Default for RoomInfo {
             fetch_last: Default::default(),
             users_typing: Default::default(),
             display_names: Default::default(),
+            memberships: Default::default(),
             draw_last: Default::default(),
             pinned_events: Default::default(),
             pinned_previews: Default::default(),
@@ -1688,6 +1772,24 @@ impl RoomInfo {
         self.set_implicit_receipt(sender, event_id);
     }
 
+    /// Insert a message with a [`EventLocation::Message`] and previews.
+    fn insert_msglike_with_preview(
+        &mut self,
+        event_id: OwnedEventId,
+        thread_root: Option<OwnedEventId>,
+        message: Message,
+        settings: &ApplicationSettings,
+        previews: &mut PreviewManager,
+    ) {
+        if settings.tunables.image_preview.enabled {
+            for (source, kind) in message.image_previews() {
+                previews.register_preview(settings, source, kind);
+            }
+        }
+
+        self.insert_msglike(event_id, thread_root, message);
+    }
+
     /// Insert a reaction to a message.
     fn insert_reaction(&mut self, react: ReactionEvent, source: Option<MediaSource>) {
         let MessageLikeEvent::Original(react) = react else {
@@ -1707,7 +1809,7 @@ impl RoomInfo {
     }
 
     /// Insert a sticker
-    pub fn insert_sticker_with_preview(
+    pub fn insert_sticker(
         &mut self,
         sticker: StickerEvent,
         settings: &ApplicationSettings,
@@ -1726,17 +1828,7 @@ impl RoomInfo {
             _ => None,
         };
 
-        if let MessageLikeEvent::Original(OriginalMessageLikeEvent {
-            content: StickerEventContent { source, .. },
-            ..
-        }) = &sticker &&
-            settings.tunables.image_preview.enabled
-        {
-            let source = source.clone().into();
-            previews.register_preview(settings, &source, PreviewKind::Message);
-        }
-
-        self.insert_msglike(event_id, thread_root, sticker.into());
+        self.insert_msglike_with_preview(event_id, thread_root, sticker.into(), settings, previews);
     }
 
     /// Insert a reaction to a message.
@@ -1759,14 +1851,14 @@ impl RoomInfo {
         if settings.tunables.image_preview.enabled &&
             let Some(source) = source.as_ref()
         {
-            previews.register_preview(settings, source, PreviewKind::Reaction);
+            previews.register_preview(settings, source, PreviewKind::Emoji);
         }
 
         self.insert_reaction(react, source);
     }
 
     /// Insert the start of a poll.
-    pub fn insert_poll_start(&mut self, poll: PollStartEvent) {
+    pub fn insert_poll_start(&mut self, poll: PollStartEvent, own_user_id: &UserId) {
         let event_id = poll.event_id().to_owned();
         let key = MessageKey {
             ts: poll.origin_server_ts().into(),
@@ -1811,7 +1903,7 @@ impl RoomInfo {
 
                     let unloaded = self.unloaded_polls.remove(&ev.event_id).unwrap_or_default();
                     let msg = MessageEvent::Poll(
-                        Poll::new(ev.event_id, ev.sender.to_owned(), ev.content, unloaded).into(),
+                        Poll::new(ev.event_id, own_user_id.to_owned(), ev.content, unloaded).into(),
                     );
                     let msg = Message::new(msg, ev.sender, ev.origin_server_ts.into());
 
@@ -1827,7 +1919,11 @@ impl RoomInfo {
     }
 
     /// Insert the start of a poll.
-    pub fn insert_unstable_poll_start(&mut self, poll: UnstablePollStartEvent) {
+    pub fn insert_unstable_poll_start(
+        &mut self,
+        poll: UnstablePollStartEvent,
+        own_user_id: &UserId,
+    ) {
         let event_id = poll.event_id().to_owned();
         let key = MessageKey {
             ts: poll.origin_server_ts().into(),
@@ -1848,8 +1944,13 @@ impl RoomInfo {
                         let unloaded =
                             self.unloaded_unstable_polls.remove(&ev.event_id).unwrap_or_default();
                         let msg = MessageEvent::UnstablePoll(
-                            UnstablePoll::new(ev.event_id, ev.sender.to_owned(), content, unloaded)
-                                .into(),
+                            UnstablePoll::new(
+                                ev.event_id,
+                                own_user_id.to_owned(),
+                                content,
+                                unloaded,
+                            )
+                            .into(),
                         );
                         let msg = Message::new(msg, ev.sender, ev.origin_server_ts.into());
 
@@ -1939,6 +2040,8 @@ impl RoomInfo {
         &mut self,
         edit_msg: RoomMessageEvent,
         replacement: Replacement<RoomMessageEventContentWithoutRelation>,
+        settings: &ApplicationSettings,
+        previews: &mut PreviewManager,
     ) {
         let RoomMessageEvent::Original(edit_msg) = edit_msg else {
             return;
@@ -1955,6 +2058,12 @@ impl RoomInfo {
                 return;
             };
             msg.insert_edit(edit_key.clone(), replacement.new_content);
+
+            if settings.tunables.image_preview.enabled {
+                for (source, kind) in msg.image_previews() {
+                    previews.register_preview(settings, source, kind);
+                }
+            }
         } else {
             // The edited message is not yet loaded
             let entry = self.unloaded_edits.entry(replacement.event_id.clone());
@@ -1986,44 +2095,28 @@ impl RoomInfo {
         self.insert_msglike(event_id, thread_root, msg.into());
     }
 
-    /// Insert a new message.
-    fn insert_message(&mut self, msg: RoomMessageEvent) {
-        let event_id = msg.event_id().to_owned();
-        let thread_root = match msg.as_original().and_then(|ev| ev.content.relates_to.as_ref()) {
-            Some(Relation::Replacement(repl)) => {
-                let repl = repl.to_owned();
-                self.insert_edit(msg, repl);
-                return;
-            },
-            Some(Relation::Thread(Thread { event_id, .. })) => Some(event_id.to_owned()),
-            _ => None,
-        };
-
-        let mut message: Message = msg.into();
-        if let Some(edits) = self.unloaded_edits.remove(&event_id) {
-            message.set_edits(edits);
-        }
-
-        self.insert_msglike(event_id, thread_root, message);
-    }
-
     /// Insert a new message event, and prepare for image-preview if it has an image attachment.
-    pub fn insert_with_preview(
+    pub fn insert_message(
         &mut self,
         ev: RoomMessageEvent,
         settings: &ApplicationSettings,
         previews: &mut PreviewManager,
     ) {
-        if let MessageLikeEvent::Original(OriginalMessageLikeEvent {
-            content: RoomMessageEventContent { msgtype: MessageType::Image(c), .. },
-            ..
-        }) = &ev &&
-            settings.tunables.image_preview.enabled
-        {
-            previews.register_preview(settings, &c.source, PreviewKind::Message)
+        let event_id = ev.event_id().to_owned();
+        let thread_root = match ev.as_original().and_then(|ev| ev.content.relates_to.as_ref()) {
+            Some(Relation::Replacement(repl)) => {
+                let repl = repl.to_owned();
+                self.insert_edit(ev, repl, settings, previews);
+                return;
+            },
+            Some(Relation::Thread(Thread { event_id, .. })) => Some(event_id.to_owned()),
+            _ => None,
+        };
+        let mut message: Message = ev.into();
+        if let Some(edits) = self.unloaded_edits.remove(&event_id) {
+            message.set_edits(edits);
         }
-
-        self.insert_message(ev);
+        self.insert_msglike_with_preview(event_id, thread_root, message, settings, previews);
     }
 
     /// Indicates whether this room has unread messages.
@@ -2168,7 +2261,7 @@ impl RoomInfo {
         settings: &ApplicationSettings,
         open_notifications: &mut HashMap<OwnedRoomId, Vec<NotificationHandle>>,
     ) {
-        let user_id = &settings.profile.user_id;
+        let user_id = &settings.user_id;
 
         let messages = match &thread {
             ReceiptThread::Main => self.get_thread(None),
@@ -2186,15 +2279,6 @@ impl RoomInfo {
                 // Handle the "do not send read receipts for our own events" part of the
                 // specification quoted above.
                 msg.sender != *user_id
-            })
-            .filter(|(_, msg)| {
-                matches!(
-                    msg.event,
-                    MessageEvent::EncryptedOriginal(..) |
-                        MessageEvent::EncryptedRedacted(..) |
-                        MessageEvent::Original(..) |
-                        MessageEvent::Redacted(..)
-                )
             })
             .flat_map(|(_, msg)| msg.event.event_id())
             .next_back()
@@ -2270,13 +2354,16 @@ impl RoomInfo {
         match n {
             0 => Line::from(vec![]),
             1 => {
-                let user = settings.get_user_span(typers[0].as_ref(), self);
+                let user =
+                    settings.get_user_span(typers[0].as_ref(), self.display_names.get(&typers[0]));
 
                 Line::from(vec![user, Span::from(" is typing...")])
             },
             2 => {
-                let user1 = settings.get_user_span(typers[0].as_ref(), self);
-                let user2 = settings.get_user_span(typers[1].as_ref(), self);
+                let user1 =
+                    settings.get_user_span(typers[0].as_ref(), self.display_names.get(&typers[0]));
+                let user2 =
+                    settings.get_user_span(typers[1].as_ref(), self.display_names.get(&typers[1]));
 
                 Line::from(vec![
                     user1,
@@ -2410,22 +2497,26 @@ pub struct Need {
 pub struct RoomNeeds {
     needs: HashMap<OwnedRoomId, Need>,
     previews: HashSet<OwnedRoomOrAliasId>,
+    notify: Arc<Notify>,
 }
 
 impl RoomNeeds {
     /// Mark a room for needing to load members.
     pub fn need_members(&mut self, room_id: OwnedRoomId) {
         self.needs.entry(room_id).or_default().members = true;
+        self.notify.notify_waiters();
     }
 
     /// Mark a room for needing to fetch its pinned events.
     pub fn need_pinned(&mut self, room_id: OwnedRoomId) {
         self.needs.entry(room_id).or_default().pinned = true;
+        self.notify.notify_waiters();
     }
 
     /// Mark a room for needing to load messages.
     pub fn need_messages(&mut self, room_id: OwnedRoomId) {
         self.needs.entry(room_id).or_default().messages.get_or_insert_default();
+        self.notify.notify_waiters();
     }
 
     /// Mark a room for needing to load messages until the given message is loaded or a retry limit
@@ -2434,6 +2525,7 @@ impl RoomNeeds {
         let messages = &mut self.needs.entry(room_id).or_default().messages.get_or_insert_default();
 
         messages.push(MessageNeed { event_id, ttl: MESSAGE_NEED_TTL });
+        self.notify.notify_waiters();
     }
 
     pub fn need_messages_all(&mut self, room_id: OwnedRoomId, message_needs: Vec<MessageNeed>) {
@@ -2443,29 +2535,33 @@ impl RoomNeeds {
             .messages
             .get_or_insert_default()
             .extend(message_needs);
+        self.notify.notify_waiters();
     }
 
     /// Request the load of a room preview.
     pub fn need_preview(&mut self, room: OwnedRoomOrAliasId) {
         self.previews.insert(room);
+        self.notify.notify_waiters();
     }
 
     /// Return all requested room previews
-    pub fn preview_needs(&mut self) -> impl Iterator<Item = OwnedRoomOrAliasId> {
+    pub fn preview_needs(&mut self) -> impl Iterator<Item = OwnedRoomOrAliasId> + use<> {
         std::mem::take(&mut self.previews).into_iter()
+    }
+
+    /// Return all requested rooms
+    pub fn room_needs(&mut self) -> impl Iterator<Item = (OwnedRoomId, Need)> + use<> {
+        std::mem::take(&mut self.needs).into_iter()
     }
 
     pub fn rooms(&self) -> usize {
         self.needs.len()
     }
-}
 
-impl IntoIterator for RoomNeeds {
-    type Item = (OwnedRoomId, Need);
-    type IntoIter = IntoIter<OwnedRoomId, Need>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.needs.into_iter()
+    /// The returned [`Notify`] instance will be notified with [`Notify::notify_waiters`] for every
+    /// inserted [`Need`].
+    pub fn notifier(&self) -> Arc<Notify> {
+        Arc::clone(&self.notify)
     }
 }
 
@@ -3142,7 +3238,7 @@ pub mod tests {
             MSG5_KEY.clone(),
         );
 
-        info.insert_with_preview(event, &settings, &mut previews);
+        info.insert_message(event, &settings, &mut previews);
 
         assert_eq!(
             info.user_receipts
@@ -3174,8 +3270,8 @@ pub mod tests {
             MSG2_KEY.clone(),
         );
 
-        info.insert_with_preview(newer, &settings, &mut previews);
-        info.insert_with_preview(older, &settings, &mut previews);
+        info.insert_message(newer, &settings, &mut previews);
+        info.insert_message(older, &settings, &mut previews);
 
         assert_eq!(
             info.user_receipts
@@ -3222,6 +3318,8 @@ pub mod tests {
 
     #[test]
     fn test_explicit_receipt_does_not_move_implicit_receipt_backwards() {
+        let settings = mock_settings();
+        let mut previews = PreviewManager::new(&settings);
         let mut info = RoomInfo::default();
         let older = mock_room_message_event(
             RoomMessageEventContent::text_plain("older"),
@@ -3234,8 +3332,8 @@ pub mod tests {
             MSG5_KEY.clone(),
         );
 
-        info.insert_message(older);
-        info.insert_message(newer);
+        info.insert_message(older, &settings, &mut previews);
+        info.insert_message(newer, &settings, &mut previews);
         info.set_receipt(ReceiptThread::Main, TEST_USER2.clone(), MSG2_EVID.clone());
 
         assert_eq!(
@@ -3248,6 +3346,8 @@ pub mod tests {
 
     #[test]
     fn test_implicit_receipt_waits_for_unloaded_explicit_receipt() {
+        let settings = mock_settings();
+        let mut previews = PreviewManager::new(&settings);
         let mut info = RoomInfo::default();
         info.set_receipt(ReceiptThread::Main, TEST_USER2.clone(), MSG5_EVID.clone());
         let older = mock_room_message_event(
@@ -3256,7 +3356,7 @@ pub mod tests {
             MSG2_KEY.clone(),
         );
 
-        info.insert_message(older);
+        info.insert_message(older, &settings, &mut previews);
 
         assert_eq!(
             info.user_receipts
@@ -3353,7 +3453,7 @@ pub mod tests {
         need_load.need_messages(room_id.clone());
         need_load.need_members(room_id.clone());
 
-        assert_eq!(need_load.into_iter().collect::<Vec<(OwnedRoomId, Need)>>(), vec![(
+        assert_eq!(need_load.room_needs().collect::<Vec<(OwnedRoomId, Need)>>(), vec![(
             room_id,
             Need {
                 members: true,

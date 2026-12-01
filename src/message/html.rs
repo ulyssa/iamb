@@ -18,17 +18,28 @@ use html5ever::tendril::{StrTendril, TendrilSink};
 use html5ever::{local_name, ns};
 use markup5ever_rcdom::{Handle, NodeData, RcDom};
 use matrix_sdk::OwnedServerName;
+use matrix_sdk::ruma::OwnedMxcUri;
+use matrix_sdk::ruma::events::room::ImageInfo;
 
 #[cfg(feature = "code-highlight")]
 use crate::message::highlight::highlight;
 use crate::message::printer::TextPrinter;
+use crate::message::{ProtocolPreview, placeholder_frame};
 use crate::prelude::*;
-use crate::util::{join_cell_text, space_text};
+use crate::preview::ImageStatus;
+use crate::util::{join_cell_text, space_text, wrapped_text};
+
+/// The deepest level of nested elements that is rendered.
+///
+/// Building and printing the [StyleTree] recurses once per level, so a message made of thousands of
+/// unclosed tags would otherwise overflow the stack.
+const MAX_NESTING_DEPTH: usize = 64;
 
 /// Generate bullet points from a [ListStyle].
 pub struct BulletIterator {
     style: ListStyle,
     pos: usize,
+    /// The number of characters the number takes up
     len: usize,
 }
 
@@ -36,7 +47,7 @@ impl BulletIterator {
     fn width(&self) -> usize {
         match self.style {
             ListStyle::Unordered => 2,
-            ListStyle::Ordered => self.len.to_string().len() + 2,
+            ListStyle::Ordered(_) => self.len + 2,
         }
     }
 }
@@ -45,19 +56,15 @@ impl Iterator for BulletIterator {
     type Item = String;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.pos == self.len {
-            return None;
-        }
-
-        self.pos += 1;
-
         let bullet = match self.style {
             ListStyle::Unordered => "- ".to_string(),
-            ListStyle::Ordered => {
-                let w = self.len.to_string().len();
+            ListStyle::Ordered(_) => {
+                let w = self.len;
                 format!("{: >w$}. ", self.pos, w = w)
             },
         };
+
+        self.pos += 1;
 
         return Some(bullet);
     }
@@ -66,13 +73,23 @@ impl Iterator for BulletIterator {
 /// Whether this list is ordered or unordered.
 #[derive(Clone, Copy, Debug)]
 pub enum ListStyle {
-    Ordered,
+    /// The `usize` is the start index.
+    Ordered(usize),
     Unordered,
 }
 
 impl ListStyle {
     fn bullets(&self, len: usize) -> BulletIterator {
-        BulletIterator { style: *self, pos: 0, len }
+        let pos = match self {
+            // Restart at 1 if the last number would not fit in a `usize`.
+            Self::Ordered(start) if start.checked_add(len).is_some() => *start,
+            Self::Ordered(_) => 1,
+            Self::Unordered => 0,
+        };
+
+        let len = (pos + len).to_string().len();
+
+        BulletIterator { style: *self, pos, len }
     }
 }
 
@@ -98,6 +115,12 @@ impl TableRow {
         }
     }
 
+    pub fn image_previews<'a>(&'a self, previews: &mut Vec<(&'a MediaSource, PreviewKind)>) {
+        for (_, cell) in &self.cells {
+            cell.image_previews(previews);
+        }
+    }
+
     fn columns(&self) -> usize {
         self.cells.len()
     }
@@ -113,6 +136,12 @@ impl TableSection {
     pub fn gather_links(&self, urls: &mut Vec<(char, Url)>) {
         for row in &self.rows {
             row.gather_links(urls);
+        }
+    }
+
+    pub fn image_previews<'a>(&'a self, previews: &mut Vec<(&'a MediaSource, PreviewKind)>) {
+        for row in &self.rows {
+            row.image_previews(previews);
         }
     }
 
@@ -139,17 +168,17 @@ impl Table {
         }
     }
 
-    fn to_text<'a>(
-        &'a self,
-        width: usize,
-        style: Style,
-        settings: &'a ApplicationSettings,
-        info: &'a RoomInfo,
-    ) -> Text<'a> {
+    pub fn image_previews<'a>(&'a self, previews: &mut Vec<(&'a MediaSource, PreviewKind)>) {
+        for section in &self.sections {
+            section.image_previews(previews);
+        }
+    }
+
+    fn to_text<'a>(&'a self, printer: &TextPrinter<'a>, style: Style) -> Text<'a> {
         let mut text = Text::default();
         let columns = self.columns();
-        let cell_total = width.saturating_sub(columns).saturating_sub(1);
-        let cell_min = cell_total / columns;
+        let cell_total = printer.width().saturating_sub(columns).saturating_sub(1);
+        let cell_min = cell_total.checked_div(columns).unwrap_or(0);
         let mut cell_slop = cell_total - cell_min * columns;
         let cell_widths = (0..columns)
             .map(|_| {
@@ -161,20 +190,23 @@ impl Table {
 
         let mut nrows = 0;
 
-        let line_style = style.patch(settings.theme.messages.table);
-        let line = settings.theme.messages.table_line.to_table_set();
+        let line_style = style.patch(printer.settings.theme.messages.table);
+        let line = printer.settings.theme.messages.table_line.to_table_set();
 
         if let Some(caption) = &self.caption {
-            let subw = width.saturating_sub(6);
-            let mut printer =
-                TextPrinter::new(subw, style, settings, info).align(Alignment::Center);
+            let mut printer = printer.sub(6).align(Alignment::Center);
             caption.print(&mut printer, style);
 
-            for mut line in printer.finish().lines {
+            for mut line in printer.finish().0.lines {
                 line.spans.insert(0, Span::styled("   ", style));
                 line.spans.push(Span::styled("   ", style));
                 text.lines.push(line);
             }
+        }
+
+        if columns == 0 {
+            // There are no cells to draw a grid around.
+            return text;
         }
 
         for section in self.sections.iter() {
@@ -214,7 +246,7 @@ impl Table {
                                 CellType::Data => style,
                             };
 
-                            cell.to_text(*w, style, settings, info)
+                            cell.to_text(*w, style, printer.settings, printer.info)
                         } else {
                             space_text(*w, style)
                         };
@@ -274,6 +306,49 @@ impl ThemeSelector {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct Image {
+    title: Option<String>,
+    alt: Option<String>,
+    width: Option<u16>,
+    height: Option<u16>,
+    src: Option<MediaSource>,
+    is_emote: bool,
+}
+
+impl Image {
+    pub fn new(src: MediaSource, info: Option<&ImageInfo>) -> Self {
+        let width = info
+            .and_then(|info| info.width)
+            .and_then(|width| u16::try_from(width).ok());
+        let height = info
+            .and_then(|info| info.height)
+            .and_then(|height| u16::try_from(height).ok());
+
+        Self {
+            src: Some(src),
+            width,
+            height,
+
+            title: None,
+            alt: None,
+            is_emote: false,
+        }
+    }
+
+    fn kind(&self) -> PreviewKind {
+        if self.is_emote {
+            return PreviewKind::Emoji;
+        }
+
+        PreviewKind::Custom(self.width, self.height)
+    }
+
+    fn preview<'a>(&self, previews: &'a PreviewManager) -> Option<&'a ImageStatus> {
+        self.src.as_ref().and_then(|src| previews.get(src, self.kind()))
+    }
+}
+
 /// A processed HTML element that we can render to the terminal.
 #[derive(Debug, Clone)]
 pub enum StyleTreeNode {
@@ -282,7 +357,7 @@ pub enum StyleTreeNode {
     Break,
     Code(Box<StyleTreeNode>, Option<String>),
     Header(Box<StyleTreeNode>, usize),
-    Image(Option<String>),
+    Image(Image),
     List(StyleTreeChildren, ListStyle),
     Paragraph(Box<StyleTreeNode>),
     Pre(Box<StyleTreeNode>),
@@ -306,9 +381,9 @@ impl StyleTreeNode {
         settings: &'a ApplicationSettings,
         info: &'a RoomInfo,
     ) -> Text<'a> {
-        let mut printer = TextPrinter::new(width, style, settings, info);
+        let mut printer = TextPrinter::new(width, style, settings, info, None);
         self.print(&mut printer, style);
-        printer.finish()
+        printer.finish().0
     }
 
     pub fn gather_links(&self, urls: &mut Vec<(char, Url)>) {
@@ -370,10 +445,49 @@ impl StyleTreeNode {
                 }
             },
 
-            StyleTreeNode::Image(_) => {},
+            StyleTreeNode::Image(..) => {},
             StyleTreeNode::Ruler => {},
             StyleTreeNode::Text(_) => {},
             StyleTreeNode::Break => {},
+        }
+    }
+
+    pub fn image_previews<'a>(&'a self, previews: &mut Vec<(&'a MediaSource, PreviewKind)>) {
+        match self {
+            StyleTreeNode::Image(img) => {
+                if let Some(source) = &img.src {
+                    previews.push((source, img.kind()));
+                }
+            },
+
+            StyleTreeNode::Blockquote(child) |
+            StyleTreeNode::Code(child, _) |
+            StyleTreeNode::Header(child, _) |
+            StyleTreeNode::Paragraph(child) |
+            StyleTreeNode::Pre(child) |
+            StyleTreeNode::Style(child, _) |
+            StyleTreeNode::Themed(child, _) => {
+                child.image_previews(previews);
+            },
+
+            StyleTreeNode::List(children, _) | StyleTreeNode::Sequence(children) => {
+                for child in children {
+                    child.image_previews(previews);
+                }
+            },
+
+            StyleTreeNode::Table(table) => {
+                table.image_previews(previews);
+            },
+
+            StyleTreeNode::Ruler |
+            StyleTreeNode::Text(..) |
+            StyleTreeNode::Break |
+            StyleTreeNode::Anchor(..) |
+            StyleTreeNode::RoomAlias(..) |
+            StyleTreeNode::RoomId(..) |
+            StyleTreeNode::UserId(..) |
+            StyleTreeNode::DisplayName(..) => {},
         }
     }
 
@@ -397,7 +511,7 @@ impl StyleTreeNode {
                 let mut subp = printer.sub(3);
                 child.print(&mut subp, style);
 
-                for mut line in subp.finish() {
+                for mut line in subp.finish().0 {
                     line.spans.insert(0, Span::styled(" ", style));
                     line.spans.insert(0, Span::styled(quote, quote_style));
                     line.spans.insert(0, Span::styled(" ", style));
@@ -429,11 +543,48 @@ impl StyleTreeNode {
                 printer.push_str(" ", style);
                 child.print(printer, style);
             },
-            StyleTreeNode::Image(None) => {},
-            StyleTreeNode::Image(Some(alt)) => {
+            StyleTreeNode::Image(img @ Image { is_emote: true, .. }) => {
+                if let Some(previews) = printer.previews &&
+                    let Some(image) = img.preview(previews) &&
+                    let ImageStatus::Loaded(image) = image
+                {
+                    printer.push_emoji(image, style);
+                } else {
+                    let title = img.title.as_deref().unwrap_or("emote");
+                    printer.push_span_nobreak(Span::styled(format!(":{title}:"), style));
+                }
+            },
+            StyleTreeNode::Image(img) => {
+                let alt = img.alt.as_deref().or(img.title.as_deref());
+
+                let mut proto = None;
+                let placeholder = match printer.previews.and_then(|previews| img.preview(previews))
+                {
+                    None => {
+                        if let Some(alt) = alt {
+                            format!("[Image Alt: {alt}]")
+                        } else {
+                            "[Image]".to_string()
+                        }
+                    },
+                    Some(ImageStatus::Queued(image_preview_size)) => {
+                        placeholder_frame(Some("Queued..."), width, image_preview_size)
+                    },
+                    Some(ImageStatus::Downloading(image_preview_size)) => {
+                        placeholder_frame(Some("Downloading..."), width, image_preview_size)
+                    },
+                    Some(ImageStatus::Loaded(backend)) => {
+                        proto = Some(backend);
+                        placeholder_frame(None, width, &backend.size())
+                    },
+                    Some(ImageStatus::Error(err)) => format!("[Image error: {err}]\n"),
+                };
+
                 printer.commit();
-                printer.push_str("Image Alt: ", style);
-                printer.push_str(alt, style);
+                if let Some(proto) = proto {
+                    printer.push_image(proto);
+                }
+                printer.push_text(wrapped_text(placeholder, width, style));
                 printer.commit();
             },
             StyleTreeNode::List(children, lt) => {
@@ -445,7 +596,7 @@ impl StyleTreeNode {
                     let mut bullet = bullets.next();
                     child.print(&mut subp, style);
 
-                    for mut line in subp.finish() {
+                    for mut line in subp.finish().0 {
                         let leading = if let Some(bullet) = bullet.take() {
                             Span::styled(bullet, style)
                         } else {
@@ -481,7 +632,7 @@ impl StyleTreeNode {
                     .into(),
                 );
 
-                for mut line in subp.finish() {
+                for mut line in subp.finish().0 {
                     line.spans.insert(0, Span::styled(border.vertical_left, style));
                     line.spans.push(Span::styled(border.vertical_right, style));
                     printer.push_line(line);
@@ -507,7 +658,7 @@ impl StyleTreeNode {
                 }
             },
             StyleTreeNode::Table(table) => {
-                let text = table.to_text(width, style, printer.settings, printer.info);
+                let text = table.to_text(printer, style);
                 printer.push_text(text);
             },
             StyleTreeNode::Break => {
@@ -523,13 +674,31 @@ impl StyleTreeNode {
             },
             StyleTreeNode::Style(child, patch) => child.print(printer, style.patch(*patch)),
             StyleTreeNode::Sequence(children) => {
+                let mut after_quote = false;
+
                 for child in children {
+                    match child {
+                        // Whitespace between elements shouldn't affect spacing.
+                        StyleTreeNode::Text(text) if text.trim().is_empty() => {},
+                        StyleTreeNode::Blockquote(_) => {
+                            if after_quote {
+                                // Keep adjacent blockquotes from visually merging.
+                                printer.commit();
+                                printer.push_break();
+                            }
+                            after_quote = true;
+                        },
+                        _ => after_quote = false,
+                    }
+
                     child.print(printer, style);
                 }
             },
 
             StyleTreeNode::UserId(user_id, _) => {
-                let mut span: Span<'a> = printer.settings().get_user_span(user_id, printer.info);
+                let mut span: Span<'a> = printer
+                    .settings()
+                    .get_user_span(user_id, printer.info.display_names.get(user_id));
                 let style = style.patch(span.style);
                 span.style = style;
 
@@ -576,6 +745,16 @@ impl StyleTree {
         return links;
     }
 
+    pub fn image_previews(&self) -> Vec<(&MediaSource, PreviewKind)> {
+        let mut previews = vec![];
+
+        for child in &self.children {
+            child.image_previews(&mut previews);
+        }
+
+        return previews;
+    }
+
     pub fn to_text<'a>(
         &'a self,
         width: usize,
@@ -583,7 +762,25 @@ impl StyleTree {
         settings: &'a ApplicationSettings,
         info: &'a RoomInfo,
     ) -> Text<'a> {
-        let mut printer = TextPrinter::new(width, style, settings, info);
+        let mut printer = TextPrinter::new(width, style, settings, info, None);
+
+        for child in self.children.iter() {
+            child.print(&mut printer, style);
+        }
+
+        printer.finish().0
+    }
+
+    /// The images are in the format `(protocol, x, y)`
+    pub fn render<'a>(
+        &'a self,
+        width: usize,
+        style: Style,
+        settings: &'a ApplicationSettings,
+        info: &'a RoomInfo,
+        previews: &'a PreviewManager,
+    ) -> (Text<'a>, Vec<ProtocolPreview>) {
+        let mut printer = TextPrinter::new(width, style, settings, info, Some(previews));
 
         for child in self.children.iter() {
             child.print(&mut printer, style);
@@ -595,6 +792,7 @@ impl StyleTree {
 
 pub struct TreeGenState {
     pub link_num: u8,
+    pub depth: usize,
 }
 
 impl TreeGenState {
@@ -702,16 +900,68 @@ fn lic2t(handles: &[Handle], state: &mut TreeGenState) -> StyleTreeChildren {
     handles.iter().filter_map(|h| li2t(h, state)).collect()
 }
 
-fn attrs_to_alt(attrs: &[Attribute]) -> Option<String> {
+fn attrs_to_start(attrs: &[Attribute]) -> Option<usize> {
     for attr in attrs {
-        if attr.name.local.as_ref() != "alt" {
+        if attr.name.local.as_ref() != "start" {
             continue;
         }
 
-        return Some(attr.value.to_string());
+        if let Ok(start) = usize::from_str(attr.value.as_ref()) {
+            return Some(start);
+        }
     }
 
     return None;
+}
+
+fn attrs_to_image(attrs: &[Attribute]) -> Image {
+    let mut title = None;
+    let mut alt = None;
+    let mut width = None;
+    let mut height = None;
+    let mut src = None;
+    let mut is_emote = false;
+
+    for attr in attrs {
+        match attr.name.local.as_ref() {
+            "title" => {
+                title = Some(attr.value.to_string());
+            },
+            "alt" => {
+                alt = Some(attr.value.to_string());
+            },
+            "width" => {
+                if let Ok(val) = u16::from_str(attr.value.as_ref()) {
+                    width = Some(val);
+                }
+            },
+            "height" => {
+                if let Ok(val) = u16::from_str(attr.value.as_ref()) {
+                    height = Some(val);
+                }
+            },
+            "src" => {
+                let uri = OwnedMxcUri::from(attr.value.to_string());
+
+                if uri.is_valid() {
+                    src = Some(uri);
+                }
+            },
+            "data-mx-emoticon" => {
+                is_emote = true;
+            },
+            _ => (),
+        }
+    }
+
+    Image {
+        title,
+        alt,
+        width,
+        height,
+        is_emote,
+        src: src.map(MediaSource::Plain),
+    }
 }
 
 fn attrs_to_href(attrs: &[Attribute]) -> Option<String> {
@@ -849,6 +1099,19 @@ fn mxid2t(
 }
 
 fn h2t(hdl: &Handle, state: &mut TreeGenState) -> StyleTreeChildren {
+    if state.depth >= MAX_NESTING_DEPTH {
+        // Leave out anything nested this deeply instead of recursing until the stack overflows.
+        return vec![];
+    }
+
+    state.depth += 1;
+    let children = h2t_node(hdl, state);
+    state.depth -= 1;
+
+    children
+}
+
+fn h2t_node(hdl: &Handle, state: &mut TreeGenState) -> StyleTreeChildren {
     let node = hdl.deref();
 
     let tree = match &node.data {
@@ -910,7 +1173,10 @@ fn h2t(hdl: &Handle, state: &mut TreeGenState) -> StyleTreeChildren {
 
                 // Lists
                 "ol" => {
-                    StyleTreeNode::List(lic2t(&node.children.borrow(), state), ListStyle::Ordered)
+                    StyleTreeNode::List(
+                        lic2t(&node.children.borrow(), state),
+                        ListStyle::Ordered(attrs_to_start(&attrs.borrow()).unwrap_or(1)),
+                    )
                 },
                 "ul" => {
                     StyleTreeNode::List(lic2t(&node.children.borrow(), state), ListStyle::Unordered)
@@ -955,7 +1221,7 @@ fn h2t(hdl: &Handle, state: &mut TreeGenState) -> StyleTreeChildren {
                 "hr" => StyleTreeNode::Ruler,
                 "br" => StyleTreeNode::Break,
 
-                "img" => StyleTreeNode::Image(attrs_to_alt(&attrs.borrow())),
+                "img" => StyleTreeNode::Image(attrs_to_image(&attrs.borrow())),
 
                 // These don't render in any special way.
                 "details" | "html" | "summary" | "sub" | "sup" => {
@@ -980,7 +1246,7 @@ fn h2t(hdl: &Handle, state: &mut TreeGenState) -> StyleTreeChildren {
 }
 
 fn dom_to_style_tree(dom: RcDom) -> StyleTree {
-    let mut state = TreeGenState { link_num: 0 };
+    let mut state = TreeGenState { link_num: 0, depth: 0 };
     let children = h2t(&dom.document, &mut state);
 
     StyleTree { children }
@@ -1260,6 +1526,29 @@ pub mod tests {
     }
 
     #[test]
+    fn test_blockquote_adjacent() {
+        let info = mock_room();
+        let settings = mock_settings();
+        let s = "<blockquote>\n<p>One</p>\n</blockquote>\n<blockquote>\n<p>Two</p>\n</blockquote>";
+        let tree = parse_matrix_html(s);
+        let text = tree.to_text(10, Style::default(), &settings, &info);
+        let style = Style::new().fg(Color::Cyan);
+        let quoted = |word: &'static str, pad: &'static str| {
+            Line::from(vec![
+                Span::raw(" "),
+                Span::styled(line::THICK_VERTICAL, style),
+                Span::raw(" "),
+                Span::raw(word),
+                Span::raw(pad),
+            ])
+        };
+        assert_eq!(text.lines.len(), 3);
+        assert_eq!(text.lines[0], quoted("One", "    "));
+        assert_eq!(text.lines[1], Line::from(vec![Span::raw(" ".repeat(10))]));
+        assert_eq!(text.lines[2], quoted("Two", "    "));
+    }
+
+    #[test]
     fn test_list_unordered() {
         let info = mock_room();
         let settings = mock_settings();
@@ -1321,6 +1610,38 @@ pub mod tests {
                 Span::raw("3")
             ])
         );
+    }
+
+    fn list_bullets(start: usize) -> Vec<Option<String>> {
+        let info = mock_room();
+        let settings = mock_settings();
+        let s = format!("<ol start=\"{start}\"><li>a</li><li>b</li></ol>");
+        let tree = parse_matrix_html(&s);
+        let text = tree.to_text(40, Style::default(), &settings, &info);
+        assert_eq!(text.lines.len(), 2);
+
+        text.lines
+            .iter()
+            .map(|line| line.spans.first().map(|span| span.content.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn test_list_ordered_start_overflow() {
+        // Numbering that would overflow a `usize` restarts at 1.
+        for start in [usize::MAX, usize::MAX - 1] {
+            assert_eq!(list_bullets(start), vec![Some("1. ".to_string()), Some("2. ".to_string())]);
+        }
+    }
+
+    #[test]
+    fn test_list_ordered_start_near_max() {
+        // The largest start for which the numbering still fits is left alone.
+        let start = usize::MAX - 2;
+        assert_eq!(list_bullets(start), vec![
+            Some(format!("{}. ", start)),
+            Some(format!("{}. ", start + 1))
+        ]);
     }
 
     #[test]
@@ -1490,6 +1811,23 @@ pub mod tests {
     }
 
     #[test]
+    fn test_table_without_cells() {
+        let info = mock_room();
+        let settings = mock_settings();
+
+        for s in ["<table></table>", "<table><tbody><tr></tr></tbody></table>"] {
+            let tree = parse_matrix_html(s);
+            let text = tree.to_text(15, Style::default(), &settings, &info);
+            assert!(text.lines.is_empty());
+        }
+
+        let s = "<table><caption>Title</caption></table>";
+        let tree = parse_matrix_html(s);
+        let text = tree.to_text(15, Style::default(), &settings, &info);
+        assert_eq!(text.lines.len(), 1);
+    }
+
+    #[test]
     fn test_matrix_reply_stripped() {
         let info = mock_room();
         let settings = mock_settings();
@@ -1639,6 +1977,20 @@ pub mod tests {
                 Span::raw(line::BOTTOM_RIGHT)
             ])
         );
+    }
+
+    #[test]
+    fn test_deeply_nested_elements() {
+        let info = mock_room();
+        let settings = mock_settings();
+
+        for tag in ["div", "blockquote", "i", "ul", "pre"] {
+            let s = format!("<p>before</p>{}after", format!("<{tag}>").repeat(5_000));
+            let tree = parse_matrix_html(s.as_str());
+            let text = tree.to_text(20, Style::default(), &settings, &info);
+
+            assert_eq!(text.lines[0].spans[0].content, "before", "{tag}");
+        }
     }
 
     #[test]

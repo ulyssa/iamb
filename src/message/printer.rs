@@ -5,18 +5,21 @@
 //! contents).
 
 use crate::base::RoomInfo;
+use crate::message::ProtocolPreview;
 use crate::prelude::*;
 use crate::util::{
     replace_emojis_in_line,
     replace_emojis_in_span,
     replace_emojis_in_str,
     space_span,
+    split_cow,
     take_width,
 };
 
 /// Wrap styled text for the current terminal width.
 pub struct TextPrinter<'a> {
     text: Text<'a>,
+    images: Vec<ProtocolPreview>,
     width: usize,
     base_style: Style,
 
@@ -27,6 +30,7 @@ pub struct TextPrinter<'a> {
 
     pub(super) settings: &'a ApplicationSettings,
     pub(super) info: &'a RoomInfo,
+    pub(super) previews: Option<&'a PreviewManager>,
 }
 
 impl<'a> TextPrinter<'a> {
@@ -36,9 +40,11 @@ impl<'a> TextPrinter<'a> {
         base_style: Style,
         settings: &'a ApplicationSettings,
         info: &'a RoomInfo,
+        previews: Option<&'a PreviewManager>,
     ) -> Self {
         TextPrinter {
             text: Text::default(),
+            images: vec![],
             width,
             base_style,
 
@@ -48,12 +54,8 @@ impl<'a> TextPrinter<'a> {
             literal: false,
             settings,
             info,
+            previews,
         }
-    }
-
-    /// The `(x, y)` position where the next text will be printed.
-    pub fn cursor_pos(&self) -> (usize, usize) {
-        (self.curr_width, self.text.lines.len())
     }
 
     /// Configure the alignment for each line.
@@ -101,6 +103,7 @@ impl<'a> TextPrinter<'a> {
     pub fn sub(&self, indent: usize) -> Self {
         TextPrinter {
             text: Text::default(),
+            images: vec![],
             width: self.width.saturating_sub(indent),
             base_style: self.base_style,
 
@@ -110,6 +113,7 @@ impl<'a> TextPrinter<'a> {
             literal: self.literal,
             settings: self.settings,
             info: self.info,
+            previews: self.previews,
         }
     }
 
@@ -182,7 +186,20 @@ impl<'a> TextPrinter<'a> {
             }
 
             // Take a leading portion of the text that fits in the line.
-            let ((s0, w), s1) = take_width(cow, self.remaining());
+            let ((mut s0, mut w), mut s1) = take_width(cow, self.remaining());
+
+            if s0.is_empty() && self.curr_width == 0 {
+                // The line is narrower than the next grapheme. Place it on its own line anyway,
+                // since otherwise no progress would ever be made.
+                let len = UnicodeSegmentation::graphemes(s1.as_ref(), true)
+                    .next()
+                    .map_or(0, str::len);
+                let (first, rest) = split_cow(s1, len);
+                w = UnicodeWidthStr::width(first.as_ref());
+                s0 = first;
+                s1 = rest;
+            }
+
             cow = s1;
 
             self.curr_spans.push(Span::styled(s0, style));
@@ -298,10 +315,29 @@ impl<'a> TextPrinter<'a> {
         self.text.lines.extend(text.lines);
     }
 
+    /// Push an image that will be forced into an Emoji size (1 row, 2 columns).
+    pub fn push_emoji(&mut self, image: &Arc<SlicedProtocol>, style: Style) {
+        if self.curr_width + 2 > self.width {
+            self.commit();
+        }
+
+        self.push_image(image);
+        self.curr_spans.push(Span::styled("  ", style));
+        self.curr_width += 2;
+    }
+
+    /// Push an image without placeholder
+    pub fn push_image(&mut self, image: &Arc<SlicedProtocol>) {
+        let y = self.text.lines.len() as u16;
+        let x = self.curr_width as u16;
+
+        self.images.push((Arc::clone(image), x, y));
+    }
+
     /// Render the contents of this printer as [Text].
-    pub fn finish(mut self) -> Text<'a> {
+    pub fn finish(mut self) -> (Text<'a>, Vec<ProtocolPreview>) {
         self.commit();
-        self.text
+        (self.text, self.images)
     }
 }
 
@@ -315,11 +351,27 @@ pub mod tests {
     fn test_push_nobreak() {
         let settings = mock_settings();
         let info = mock_room();
-        let mut printer = TextPrinter::new(5, Style::default(), &settings, &info);
+        let mut printer = TextPrinter::new(5, Style::default(), &settings, &info, None);
         printer.push_span_nobreak("hello world".into());
-        let text = printer.finish();
+        let text = printer.finish().0;
         assert_eq!(text.lines.len(), 1);
         assert_eq!(text.lines[0].spans.len(), 1);
         assert_eq!(text.lines[0].spans[0].content, "hello world");
+    }
+
+    #[test]
+    fn test_push_str_wide_char_wider_than_width() {
+        let settings = mock_settings();
+        let info = mock_room();
+        let mut printer = TextPrinter::new(1, Style::default(), &settings, &info, None);
+        printer.push_str("a世b", Style::default());
+        let text = printer.finish();
+        let lines: Vec<String> = text
+            .0
+            .lines
+            .iter()
+            .map(|line| line.spans.iter().map(|span| span.content.as_ref()).collect())
+            .collect();
+        assert_eq!(lines, vec!["a", "世", "b"]);
     }
 }
