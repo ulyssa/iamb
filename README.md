@@ -85,6 +85,7 @@ system's SQLite instead of using a bundled SQLite.
 ### Crate features
 
 - `bundled`: use bundled SQLite instead of system library (default)
+- `code-highlight`: enable syntax highlighting for code blocks (default)
 - `desktop`: enable desktop notifications and clipboard support (default)
 - `max_level_warn`: disable support for more verbose logging than the default `warn` level
 - `max_level_error`: disable support for more verbose logging than the `error` level
