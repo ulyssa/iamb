@@ -471,11 +471,14 @@ pub async fn get_receipts_for_timeline_events(
             "Requesting redecryption of {} events",
             redecryption_requests.len()
         );
-        room.client().event_cache().request_decryption(DecryptionRetryRequest {
-            room_id: room.room_id().to_owned(),
-            utd_session_ids: redecryption_requests,
-            refresh_info_session_ids: Default::default(),
-        });
+        room.client()
+            .event_cache()
+            .expect("event cache disabled")
+            .request_decryption(DecryptionRetryRequest {
+                room_id: room.room_id().to_owned(),
+                utd_session_ids: redecryption_requests,
+                refresh_info_session_ids: Default::default(),
+            });
     }
 
     msgs
@@ -485,7 +488,13 @@ async fn load_older_one(room: &MatrixRoom) -> MessageFetchResult {
     // Update cached encryption state. This is a noop if the state is already cached.
     let _ = room.request_encryption_state().await;
 
-    let (cache, _drop_handle) = room.event_cache().await.map_err(IambError::from)?;
+    let (cache, _drop_handle) = room
+        .client()
+        .event_cache()
+        .expect("event cache disabled")
+        .room(room.room_id())
+        .await
+        .map_err(IambError::from)?;
 
     let outcome = cache
         .pagination()
@@ -678,7 +687,12 @@ async fn load_initial_messages(client: Client, store: AsyncProgramStore) {
 
     // load initial cache
     for room in rooms.iter().filter(|room| !room.is_space()) {
-        let cache = match room.event_cache().await {
+        let cache = match client
+            .event_cache()
+            .expect("event cache disabled")
+            .room(room.room_id())
+            .await
+        {
             Ok((c, _)) => c,
             Err(e) => {
                 // we got the room id from the client and have subscribed to the event cache,
