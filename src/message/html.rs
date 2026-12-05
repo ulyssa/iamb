@@ -21,6 +21,8 @@ use matrix_sdk::OwnedServerName;
 use matrix_sdk::ruma::OwnedMxcUri;
 use matrix_sdk::ruma::events::room::ImageInfo;
 
+#[cfg(feature = "code-highlight")]
+use crate::message::highlight::highlight;
 use crate::message::printer::TextPrinter;
 use crate::message::{ProtocolPreview, placeholder_frame};
 use crate::prelude::*;
@@ -353,7 +355,6 @@ pub enum StyleTreeNode {
     Anchor(Box<StyleTreeNode>, char, Url),
     Blockquote(Box<StyleTreeNode>),
     Break,
-    #[allow(dead_code)]
     Code(Box<StyleTreeNode>, Option<String>),
     Header(Box<StyleTreeNode>, usize),
     Image(Image),
@@ -517,12 +518,18 @@ impl StyleTreeNode {
                     printer.push_line(line);
                 }
             },
-            StyleTreeNode::Code(child, _) => {
+            StyleTreeNode::Code(child, lang) => {
                 let style = style.patch(printer.settings().theme.messages.code);
 
                 let old_style = printer.replace_base_style(style);
 
-                child.print(printer, style);
+                if let Some(spans) = highlight_code(child, lang.as_deref(), printer) {
+                    for (patch, s) in spans {
+                        printer.push_str(s, style.patch(patch));
+                    }
+                } else {
+                    child.print(printer, style);
+                }
 
                 printer.replace_base_style(old_style);
             },
@@ -969,15 +976,63 @@ fn attrs_to_href(attrs: &[Attribute]) -> Option<String> {
     return None;
 }
 
+/// Get the text of a code block, if it's a single piece of plain text.
+#[cfg(feature = "code-highlight")]
+fn code_text(node: &StyleTreeNode) -> Option<&str> {
+    match node {
+        StyleTreeNode::Text(s) => Some(s.as_ref()),
+        StyleTreeNode::Sequence(children) => {
+            match children.as_slice() {
+                [child] => code_text(child),
+                _ => None,
+            }
+        },
+        _ => None,
+    }
+}
+
+/// Syntax highlight the contents of a `<code>` block inside of a `<pre>` block.
+///
+/// Returns [None] when highlighting is disabled, the block has no language, the language isn't
+/// recognized, or the block contains more than plain text, in which case it should be printed
+/// normally.
+#[cfg(feature = "code-highlight")]
+fn highlight_code<'a>(
+    child: &'a StyleTreeNode,
+    lang: Option<&str>,
+    printer: &TextPrinter<'a>,
+) -> Option<Vec<(Style, &'a str)>> {
+    let tunables = printer.tunables();
+
+    if !tunables.code_highlight || !printer.is_literal() {
+        // Only highlight multi-line code blocks, and not inline code.
+        return None;
+    }
+
+    highlight(code_text(child)?, lang?, &tunables.code_highlight_theme)
+}
+
+/// Without the `code-highlight` feature, code blocks are always printed normally.
+#[cfg(not(feature = "code-highlight"))]
+fn highlight_code<'a>(
+    _: &'a StyleTreeNode,
+    _: Option<&str>,
+    _: &TextPrinter<'a>,
+) -> Option<Vec<(Style, &'a str)>> {
+    None
+}
+
 fn attrs_to_language(attrs: &[Attribute]) -> Option<String> {
     for attr in attrs {
         if attr.name.local.deref() != "class" {
             continue;
         }
 
-        for class in attr.value.as_ref().unicode_words() {
-            if class.len() > 9 && class.starts_with("language-") {
-                return Some(class[9..].to_string());
+        for class in attr.value.as_ref().split_ascii_whitespace() {
+            if let Some(lang) = class.strip_prefix("language-") &&
+                !lang.is_empty()
+            {
+                return Some(lang.to_string());
             }
         }
     }
@@ -1965,6 +2020,127 @@ pub mod tests {
                 Span::raw(replacement.as_str()),
                 space_span(20 - replacement_width, Style::default()),
             ])]);
+        }
+    }
+
+    fn code_language(html: &str) -> Option<String> {
+        let tree = parse_matrix_html(html);
+
+        fn find(node: &StyleTreeNode) -> Option<Option<String>> {
+            match node {
+                StyleTreeNode::Code(_, lang) => Some(lang.clone()),
+                StyleTreeNode::Pre(child) => find(child),
+                StyleTreeNode::Sequence(children) => children.iter().find_map(find),
+                _ => None,
+            }
+        }
+
+        tree.children.iter().find_map(find).expect("no <code> element")
+    }
+
+    #[test]
+    fn test_code_language_class() {
+        let lang = |class: &str| code_language(&format!("<pre><code {class}>x</code></pre>"));
+
+        assert_eq!(lang("class=\"language-rust\""), Some("rust".into()));
+        assert_eq!(lang("class=\"language-c++\""), Some("c++".into()));
+        assert_eq!(lang("class=\"hljs language-python extra\""), Some("python".into()));
+        assert_eq!(lang("class=\"  language-js\t\""), Some("js".into()));
+        assert_eq!(lang("class=\"language-\""), None);
+        assert_eq!(lang("class=\"lang-rust\""), None);
+        assert_eq!(lang("data-lang=\"language-rust\""), None);
+        assert_eq!(lang(""), None);
+    }
+
+    fn render_code(html: &str, highlight: bool) -> Vec<Line<'static>> {
+        let info = mock_room();
+        let mut settings = mock_settings();
+        settings.tunables.code_highlight = highlight;
+
+        let tree = parse_matrix_html(html);
+        let text = tree.to_text(30, Style::default(), &settings, &info);
+
+        text.lines
+            .into_iter()
+            .map(|line| {
+                let spans = line
+                    .spans
+                    .into_iter()
+                    .map(|span| Span::styled(span.content.into_owned(), span.style))
+                    .collect::<Vec<_>>();
+                Line::from(spans)
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "code-highlight")]
+    fn line_text(line: &Line) -> String {
+        line.spans.iter().map(|span| span.content.as_ref()).collect()
+    }
+
+    #[test]
+    #[cfg(feature = "code-highlight")]
+    fn test_pre_tag_highlight() {
+        let code_style = mock_settings().theme.messages.code_block;
+        let s = concat!(
+            "<pre><code class=\"language-rust\">",
+            "fn f() {\n",
+            "    // note\n",
+            "    let s = \"hi\";\n",
+            "}\n",
+            "</code></pre>\n"
+        );
+
+        let plain = render_code(s, false);
+        let colored = render_code(s, true);
+
+        // Same text and borders, only the colours change.
+        assert_eq!(plain.len(), colored.len());
+        for (p, c) in plain.iter().zip(colored.iter()) {
+            assert_eq!(line_text(p), line_text(c));
+        }
+        assert_eq!(plain[0], colored[0]);
+        assert_eq!(plain[plain.len() - 1], colored[colored.len() - 1]);
+
+        let fg_of = |needle: &str| {
+            colored
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .find(|span| span.content.contains(needle))
+                .map(|span| span.style.fg)
+                .unwrap_or_else(|| panic!("no span containing {needle:?}"))
+        };
+
+        let keyword = fg_of("fn");
+        let comment = fg_of("note");
+        let string = fg_of("hi");
+        assert!(keyword.is_some() && comment.is_some() && string.is_some());
+        assert_ne!(keyword, comment);
+        assert_ne!(keyword, string);
+        assert_ne!(comment, string);
+
+        // The code block keeps its configured background.
+        for line in &colored[1..colored.len() - 1] {
+            let inner = &line.spans[1..line.spans.len() - 1];
+            assert!(inner.iter().all(|span| span.style.bg == code_style.bg));
+        }
+    }
+
+    #[test]
+    fn test_pre_tag_highlight_fallback() {
+        let code = "fn f() {\n    // note\n}\n";
+
+        for html in [
+            // No language at all.
+            format!("<pre><code>{code}</code></pre>"),
+            // A language we don't know about.
+            format!("<pre><code class=\"language-not-a-real-language\">{code}</code></pre>"),
+            // Inline code isn't highlighted.
+            "<p>Run <code class=\"language-rust\">fn f() {}</code> now</p>".to_string(),
+            // Formatting inside of a code block.
+            "<pre><code class=\"language-rust\">fn <b>f</b>() {}\n</code></pre>".to_string(),
+        ] {
+            assert_eq!(render_code(&html, true), render_code(&html, false), "{html}");
         }
     }
 }
