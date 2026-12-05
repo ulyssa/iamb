@@ -822,7 +822,7 @@ fn get_node(hdl: &Handle, want: &str, state: &mut TreeGenState) -> Option<StyleT
     let node = hdl.deref();
 
     if let NodeData::Element { name, .. } = &node.data {
-        if name.local.as_ref() != want {
+        if name.local.deref() != want {
             return None;
         }
 
@@ -849,7 +849,7 @@ fn table_row(hdl: &Handle, state: &mut TreeGenState) -> Option<TableRow> {
     let node = hdl.deref();
 
     if let NodeData::Element { name, .. } = &node.data {
-        if name.local.as_ref() != "tr" {
+        if name.local.deref() != "tr" {
             return None;
         }
 
@@ -895,7 +895,7 @@ fn lic2t(handles: &[Handle], state: &mut TreeGenState) -> StyleTreeChildren {
 
 fn attrs_to_start(attrs: &[Attribute]) -> Option<usize> {
     for attr in attrs {
-        if attr.name.local.as_ref() != "start" {
+        if attr.name.local.deref() != "start" {
             continue;
         }
 
@@ -959,7 +959,7 @@ fn attrs_to_image(attrs: &[Attribute]) -> Image {
 
 fn attrs_to_href(attrs: &[Attribute]) -> Option<String> {
     for attr in attrs {
-        if attr.name.local.as_ref() != "href" {
+        if attr.name.local.deref() != "href" {
             continue;
         }
 
@@ -971,7 +971,7 @@ fn attrs_to_href(attrs: &[Attribute]) -> Option<String> {
 
 fn attrs_to_language(attrs: &[Attribute]) -> Option<String> {
     for attr in attrs {
-        if attr.name.local.as_ref() != "class" {
+        if attr.name.local.deref() != "class" {
             continue;
         }
 

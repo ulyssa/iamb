@@ -2671,7 +2671,11 @@ impl ChatStore {
     /// which makes sure that we re-fetch any missing events (such as those sent by
     /// recently unignored users that a re-fetch would make appear in the timeline).
     pub async fn clear_room_cache(&mut self, client: &Client) -> Result<(), IambError> {
-        client.event_cache().clear_all_rooms().await?;
+        client
+            .event_cache()
+            .expect("event cache disabled")
+            .clear_all_rooms()
+            .await?;
         for room in client.joined_rooms() {
             let room_id = room.room_id().to_owned();
             let room = self.rooms.get_or_default(room_id.clone());
