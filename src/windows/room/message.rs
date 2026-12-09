@@ -82,12 +82,13 @@ impl MessageState {
         match act {
             MessageAction::Copy(target) => {
                 #[cfg(feature = "desktop")]
-                let clipboard = &mut store.application.clipboard;
+                let clipboard =
+                    (&mut store.application.clipboard, &mut store.application.copied_file);
                 #[cfg(not(feature = "desktop"))]
                 let clipboard = &mut ();
 
                 let client = &store.application.worker.client;
-                chat::msg_copy(ctx, client, msg, settings, target, clipboard).await
+                chat::msg_copy(ctx, client, msg, target, clipboard).await
             },
             MessageAction::Download(filename, flags) => {
                 chat::msg_download(

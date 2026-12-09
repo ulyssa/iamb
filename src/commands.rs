@@ -435,7 +435,6 @@ fn iamb_copy(desc: CommandDescription, ctx: &mut ProgContext) -> ProgResult {
 
     let target = match args.as_slice() {
         [arg] if arg == "image" => CopyTarget::Image,
-        [arg] if arg == "thumbnail" => CopyTarget::Thumbnail,
         [arg] if arg == "file" => CopyTarget::File,
         _ => return Result::Err(CommandError::InvalidArgument),
     };
@@ -1977,10 +1976,6 @@ mod tests {
         let act = IambAction::Message(MessageAction::Copy(CopyTarget::Image));
         assert_eq!(res, vec![(act.into(), ctx.clone())]);
 
-        let res = cmds.input_cmd("copy thumbnail", ctx.clone()).unwrap();
-        let act = IambAction::Message(MessageAction::Copy(CopyTarget::Thumbnail));
-        assert_eq!(res, vec![(act.into(), ctx.clone())]);
-
         let res = cmds.input_cmd("copy file", ctx.clone()).unwrap();
         let act = IambAction::Message(MessageAction::Copy(CopyTarget::File));
         assert_eq!(res, vec![(act.into(), ctx.clone())]);
@@ -1991,7 +1986,10 @@ mod tests {
         let res = cmds.input_cmd("copy foo", ctx.clone());
         assert_eq!(res, Err(CommandError::InvalidArgument));
 
-        let res = cmds.input_cmd("copy image thumbnail", ctx.clone());
+        let res = cmds.input_cmd("copy thumbnail", ctx.clone());
+        assert_eq!(res, Err(CommandError::InvalidArgument));
+
+        let res = cmds.input_cmd("copy image file", ctx.clone());
         assert_eq!(res, Err(CommandError::InvalidArgument));
     }
 

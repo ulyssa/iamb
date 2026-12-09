@@ -117,11 +117,7 @@ pub enum CopyTarget {
     /// The full image attached to an image message.
     Image,
 
-    /// The thumbnail of an image, video or file message: the one the sender attached, or
-    /// for an unencrypted image without one, a thumbnail made by the homeserver.
-    Thumbnail,
-
-    /// The attachment itself, saved to the downloads directory and copied as a file.
+    /// The attachment itself, copied as a file.
     File,
 }
 
@@ -2652,6 +2648,10 @@ pub struct ChatStore {
     /// contents are served only while a handle exists.
     #[cfg(feature = "desktop")]
     pub clipboard: Option<arboard::Clipboard>,
+
+    /// The temporary file `:copy file` put on the clipboard, removed when replaced or on exit.
+    #[cfg(feature = "desktop")]
+    pub copied_file: Option<matrix_sdk::media::MediaFileHandle>,
 }
 
 impl ChatStore {
@@ -2684,6 +2684,8 @@ impl ChatStore {
             open_notifications: Default::default(),
             #[cfg(feature = "desktop")]
             clipboard: None,
+            #[cfg(feature = "desktop")]
+            copied_file: None,
         };
 
         Ok(store)
