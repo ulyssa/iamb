@@ -125,6 +125,12 @@ Recover the encryption secrets from the backup on your homeserver, verifying thi
 .Bl -tag -width Ds
 .It Sy ":message"
 View more information about the focused message.
+.It Sy ":copy file"
+Download the attachment of the selected message and copy it to the system clipboard as a file, keeping its original format.
+.It Sy ":copy image"
+Copy the image attached to the selected message to the system clipboard.
+.It Sy ":copy thumbnail"
+Copy the thumbnail of the selected image, video or file to the system clipboard; for an unencrypted image sent without one, the homeserver makes it.
 .It Sy ":download [path]"
 Download an attachment from the selected message and save it to the optional path.
 .It Sy ":open [path]"

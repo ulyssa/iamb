@@ -33,7 +33,7 @@ use modalkit_ratatui::textbox::{TextBox, TextBoxState};
 use ratatui::prelude::Stylize;
 use regex::Regex;
 
-use crate::base::{DownloadFlags, EchoLocation};
+use crate::base::{CopyTarget, DownloadFlags, EchoLocation};
 use crate::config::EncryptionIndicatorLocation;
 use crate::message::{MessageId, text_to_message, text_to_text_message_event_content};
 use crate::prelude::*;
@@ -216,6 +216,14 @@ impl ChatState {
                 let prompt = Box::new(prompt);
 
                 Err(UIError::NeedConfirm(prompt))
+            },
+            MessageAction::Copy(target) => {
+                #[cfg(feature = "desktop")]
+                let clipboard = &mut store.application.clipboard;
+                #[cfg(not(feature = "desktop"))]
+                let clipboard = &mut ();
+
+                msg_copy(ctx, client, msg, settings, target, clipboard).await
             },
             MessageAction::Download(filename, flags) => {
                 msg_download(
@@ -660,6 +668,223 @@ fn open_links(msg: &Message) -> UIError<IambInfo> {
     UIError::NeedConfirm(Box::new(dialog))
 }
 
+/// Size asked of the homeserver for an image sent without a thumbnail, the largest of the
+/// sizes the Matrix spec suggests servers pre-generate.
+#[cfg(feature = "desktop")]
+const SERVER_THUMBNAIL: (u32, u32) = (800, 600);
+
+/// Pick the image that `:copy image` or `:copy thumbnail` fetches.
+///
+/// A thumbnail is the one the sender attached; failing that, an unencrypted image is
+/// thumbnailed by the homeserver, since bridges often attach none. It never falls back to
+/// the full image.
+#[cfg(feature = "desktop")]
+fn image_request(
+    thumbnail: bool,
+    msgtype: Option<&MessageType>,
+) -> Result<MediaRequestParameters, &'static str> {
+    let file = |source| MediaRequestParameters { source, format: MediaFormat::File };
+
+    let sender_thumbnail = match (thumbnail, msgtype) {
+        (false, Some(MessageType::Image(c))) => return Ok(file(c.source.clone())),
+        (false, _) => return Err("The selected message does not contain an image"),
+        (true, Some(MessageType::Image(c))) => {
+            if let Some(source) = c.info.as_ref().and_then(|i| i.thumbnail_source.clone()) {
+                return Ok(file(source));
+            }
+
+            if let MediaSource::Plain(_) = c.source {
+                let (width, height) = SERVER_THUMBNAIL;
+                let size =
+                    matrix_sdk::media::MediaThumbnailSettings::new(width.into(), height.into());
+                let format = MediaFormat::Thumbnail(size);
+                return Ok(MediaRequestParameters { source: c.source.clone(), format });
+            }
+
+            None
+        },
+        (true, Some(MessageType::Video(c))) => {
+            c.info.as_ref().and_then(|i| i.thumbnail_source.clone())
+        },
+        (true, Some(MessageType::File(c))) => {
+            c.info.as_ref().and_then(|i| i.thumbnail_source.clone())
+        },
+        (true, _) => None,
+    };
+
+    sender_thumbnail
+        .map(file)
+        .ok_or("The selected message does not have a thumbnail")
+}
+
+#[cfg(feature = "desktop")]
+fn clipboard_error(err: arboard::Error) -> UIError<IambInfo> {
+    UIError::Failure(format!("Could not use the system clipboard: {err}"))
+}
+
+#[cfg(feature = "desktop")]
+pub async fn msg_copy(
+    ctx: ProgramContext,
+    client: &Client,
+    msg: &Message,
+    settings: &ApplicationSettings,
+    target: CopyTarget,
+    clipboard: &mut Option<arboard::Clipboard>,
+) -> IambResult<Vec<(Action<IambInfo>, EditContext)>> {
+    let msgtype = msg.event.msgtype();
+
+    let info = if target == CopyTarget::File {
+        let Some((source, name)) = msgtype.and_then(attachment) else {
+            return Err(IambError::NoAttachment.into());
+        };
+        let dir = settings.dirs.downloads.clone().ok_or(IambError::NoDownloadDir)?;
+        let path = save_attachment(client, source, &name, dir, DownloadFlags::NONE).await?;
+
+        open_clipboard(clipboard)?
+            .set()
+            .file_list(&[&path])
+            .map_err(clipboard_error)?;
+        format!("Copied {} to the clipboard", path.display())
+    } else {
+        let thumbnail = target == CopyTarget::Thumbnail;
+        let req = image_request(thumbnail, msgtype).map_err(|e| UIError::Failure(e.into()))?;
+        let bytes = client
+            .media()
+            .get_media_content(&req, true)
+            .await
+            .map_err(IambError::from)?;
+        let image = tokio::task::spawn_blocking(move || image::load_from_memory(&bytes))
+            .await
+            .map_err(|err| UIError::Failure(err.to_string()))?
+            .map_err(IambError::from)?
+            .into_rgba8();
+        let data = arboard::ImageData {
+            width: image.width() as usize,
+            height: image.height() as usize,
+            bytes: image.into_raw().into(),
+        };
+
+        open_clipboard(clipboard)?.set_image(data).map_err(clipboard_error)?;
+        String::from("Image copied to the clipboard")
+    };
+
+    Ok(vec![(Action::ShowInfoMessage(info.into()), ctx)])
+}
+
+#[cfg(feature = "desktop")]
+fn open_clipboard(
+    clipboard: &mut Option<arboard::Clipboard>,
+) -> IambResult<&mut arboard::Clipboard> {
+    match clipboard {
+        Some(clipboard) => Ok(clipboard),
+        None => Ok(clipboard.insert(arboard::Clipboard::new().map_err(clipboard_error)?)),
+    }
+}
+
+/// Without the `desktop` feature iamb has no access to the system clipboard.
+#[cfg(not(feature = "desktop"))]
+pub async fn msg_copy(
+    _: ProgramContext,
+    _: &Client,
+    _: &Message,
+    _: &ApplicationSettings,
+    _: CopyTarget,
+    _: &mut (),
+) -> IambResult<Vec<(Action<IambInfo>, EditContext)>> {
+    let msg = "This build of iamb has no clipboard support";
+    Err(UIError::Failure(msg.into()))
+}
+
+fn attachment(msgtype: &MessageType) -> Option<(MediaSource, String)> {
+    match msgtype {
+        MessageType::Audio(c) => Some((c.source.clone(), c.filename().to_owned())),
+        MessageType::File(c) => Some((c.source.clone(), c.filename().to_owned())),
+        MessageType::Image(c) => Some((c.source.clone(), c.filename().to_owned())),
+        MessageType::Video(c) => Some((c.source.clone(), c.filename().to_owned())),
+        _ => None,
+    }
+}
+
+/// Turn a file name taken from an event into a single path component, so it cannot
+/// leave the downloads directory whichever separators the platform accepts.
+fn local_filename(name: &str) -> String {
+    let name = name.replace(['/', '\\'], "_");
+
+    // NTFS reads "a:b" as stream b of file a, and the other characters are not allowed.
+    // debt: reserved names such as CON or a trailing dot still pass; a sanitizer crate
+    // like sanitize-filename would cover them if iamb takes on the dependency.
+    #[cfg(windows)]
+    let name: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || "<>:\"|?*".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+
+    let mut parts = std::path::Path::new(&name).components();
+
+    // Anything but one plain component, such as "..", "" or a Windows drive prefix
+    // like "C:", would make PathBuf::push leave or replace the directory.
+    match (parts.next(), parts.next()) {
+        (Some(std::path::Component::Normal(_)), None) => name,
+        _ => String::from("attachment"),
+    }
+}
+
+/// Save an attachment under `filename`, or under its own name when `filename` is a
+/// directory, and return the path it was written to.
+async fn save_attachment(
+    client: &Client,
+    source: MediaSource,
+    msg_filename: &str,
+    mut filename: PathBuf,
+    flags: DownloadFlags,
+) -> IambResult<PathBuf> {
+    let media = client.media();
+    if filename.is_dir() {
+        filename.push(local_filename(msg_filename));
+    }
+    if filename.exists() && !flags.contains(DownloadFlags::FORCE) {
+        // Find an incrementally suffixed filename, e.g. image-2.jpg -> image-3.jpg
+        if let Some(stem) = filename.file_stem().and_then(OsStr::to_str) {
+            let ext = filename.extension();
+            let mut filename_incr = filename.clone();
+            for n in 1..=1000 {
+                if let Some(ext) = ext.and_then(OsStr::to_str) {
+                    filename_incr.set_file_name(format!("{stem}-{n}.{ext}"));
+                } else {
+                    filename_incr.set_file_name(format!("{stem}-{n}"));
+                }
+
+                if !filename_incr.exists() {
+                    filename = filename_incr;
+                    break;
+                }
+            }
+        }
+    }
+    if !filename.exists() || flags.contains(DownloadFlags::FORCE) {
+        let req = MediaRequestParameters { source, format: MediaFormat::File };
+
+        let bytes = media.get_media_content(&req, true).await.map_err(IambError::from)?;
+
+        fs::write(filename.as_path(), bytes.as_slice())?;
+    } else if !flags.contains(DownloadFlags::OPEN) {
+        let msg = format!(
+            "The file {} already exists; add ! to end of command to overwrite it.",
+            filename.display()
+        );
+        let err = UIError::Failure(msg);
+
+        return Err(err);
+    }
+    Ok(filename)
+}
+
 pub async fn msg_download(
     ctx: ProgramContext,
     client: &Client,
@@ -696,62 +921,20 @@ pub async fn msg_download(
             };
         }
 
-        let media = client.media();
-        let mut filename = match (filename, &settings.dirs.downloads) {
+        let filename = match (filename, &settings.dirs.downloads) {
             (Some(f), _) => f,
             (None, Some(downloads)) => downloads.clone(),
             (None, None) => return Err(IambError::NoDownloadDir.into()),
         };
-        let (source, msg_filename) = match msgtype {
-            MessageType::Audio(c) => (c.source.clone(), c.filename()),
-            MessageType::File(c) => (c.source.clone(), c.filename()),
-            MessageType::Image(c) => (c.source.clone(), c.filename()),
-            MessageType::Video(c) => (c.source.clone(), c.filename()),
-            _ => {
-                if !flags.contains(DownloadFlags::OPEN) {
-                    return Err(IambError::NoAttachment.into());
-                }
-                let err = open_links(msg);
-                return Err(err);
-            },
-        };
-        if filename.is_dir() {
-            filename.push(msg_filename.replace(std::path::MAIN_SEPARATOR_STR, "_"));
-        }
-        if filename.exists() && !flags.contains(DownloadFlags::FORCE) {
-            // Find an incrementally suffixed filename, e.g. image-2.jpg -> image-3.jpg
-            if let Some(stem) = filename.file_stem().and_then(OsStr::to_str) {
-                let ext = filename.extension();
-                let mut filename_incr = filename.clone();
-                for n in 1..=1000 {
-                    if let Some(ext) = ext.and_then(OsStr::to_str) {
-                        filename_incr.set_file_name(format!("{stem}-{n}.{ext}"));
-                    } else {
-                        filename_incr.set_file_name(format!("{stem}-{n}"));
-                    }
-
-                    if !filename_incr.exists() {
-                        filename = filename_incr;
-                        break;
-                    }
-                }
+        let Some((source, msg_filename)) = attachment(msgtype) else {
+            if !flags.contains(DownloadFlags::OPEN) {
+                return Err(IambError::NoAttachment.into());
             }
-        }
-        if !filename.exists() || flags.contains(DownloadFlags::FORCE) {
-            let req = MediaRequestParameters { source, format: MediaFormat::File };
-
-            let bytes = media.get_media_content(&req, true).await.map_err(IambError::from)?;
-
-            fs::write(filename.as_path(), bytes.as_slice())?;
-        } else if !flags.contains(DownloadFlags::OPEN) {
-            let msg = format!(
-                "The file {} already exists; add ! to end of command to overwrite it.",
-                filename.display()
-            );
-            let err = UIError::Failure(msg);
-
+            let err = open_links(msg);
             return Err(err);
-        }
+        };
+        let filename =
+            save_attachment(client, source, &msg_filename, filename, flags.clone()).await?;
         let info = if flags.contains(DownloadFlags::OPEN) {
             let target = filename.clone().into_os_string();
             match open_command(settings.tunables.open_command.as_ref(), target) {
@@ -1611,6 +1794,136 @@ mod tests {
 
         let text = MessageType::Text(TextMessageEventContent::plain("not a location"));
         assert_eq!(location_geo_uri(&text), None);
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn test_image_request() {
+        use matrix_sdk::media::{
+            MediaFormat,
+            MediaRequestParameters,
+            MediaThumbnailSettings,
+            UniqueKey,
+        };
+        use matrix_sdk::ruma::events::room::ImageInfo;
+        use matrix_sdk::ruma::events::room::message::{
+            FileInfo,
+            FileMessageEventContent,
+            ImageMessageEventContent,
+            TextMessageEventContent,
+            VideoInfo,
+            VideoMessageEventContent,
+        };
+
+        // The request types have no PartialEq, so compare their cache keys.
+        let key = |r: Result<MediaRequestParameters, &str>| r.ok().map(|r| r.unique_key());
+        let request = |source: &MediaSource, format| {
+            Some(MediaRequestParameters { source: source.clone(), format }.unique_key())
+        };
+        let full_src = MediaSource::Plain("mxc://example.org/full".into());
+        let full = request(&full_src, MediaFormat::File);
+        let thumb_src = MediaSource::Plain("mxc://example.org/thumb".into());
+        let thumb = request(&thumb_src, MediaFormat::File);
+
+        let mut info = ImageInfo::default();
+        info.thumbnail_source = Some(thumb_src.clone());
+        let image = MessageType::Image(
+            ImageMessageEventContent::plain("image".into(), "mxc://example.org/full".into())
+                .info(Some(Box::new(info))),
+        );
+        assert_eq!(key(image_request(false, Some(&image))), full.clone());
+        assert_eq!(key(image_request(true, Some(&image))), thumb.clone());
+
+        // Without a sender thumbnail, the homeserver resizes the image instead of :copy
+        // thumbnail falling back to the full image.
+        let bare = MessageType::Image(ImageMessageEventContent::plain(
+            "image".into(),
+            "mxc://example.org/full".into(),
+        ));
+        assert_eq!(key(image_request(false, Some(&bare))), full);
+        let (width, height) = SERVER_THUMBNAIL;
+        let size = MediaThumbnailSettings::new(width.into(), height.into());
+        let server_thumb = request(&full_src, MediaFormat::Thumbnail(size));
+        assert_eq!(key(image_request(true, Some(&bare))), server_thumb);
+        assert_ne!(server_thumb, full);
+
+        // The homeserver cannot thumbnail ciphertext, so an encrypted image without a
+        // sender thumbnail has none.
+        let encrypted: ImageMessageEventContent = serde_json::from_value(serde_json::json!({
+            "msgtype": "m.image",
+            "body": "image",
+            "file": {
+                "url": "mxc://example.org/encrypted",
+                "key": {
+                    "kty": "oct",
+                    "key_ops": ["encrypt", "decrypt"],
+                    "alg": "A256CTR",
+                    "k": "qcHVMSgYg-71CauWBezXI5qkaRb0LuIy-Wx5kIaHMIA",
+                    "ext": true
+                },
+                "iv": "X85+XgHN+HEAAAAAAAAAAA",
+                "hashes": {"sha256": "5qG4fFnbbVdlAW1jTpBGlUaOCNVJn9u3H4AqZmB5nRQ"},
+                "v": "v2"
+            }
+        }))
+        .unwrap();
+        let encrypted = MessageType::Image(encrypted);
+        assert!(image_request(false, Some(&encrypted)).is_ok());
+        assert!(image_request(true, Some(&encrypted)).is_err());
+
+        let mut info = VideoInfo::default();
+        info.thumbnail_source = Some(thumb_src.clone());
+        let video = MessageType::Video(
+            VideoMessageEventContent::plain("video".into(), "mxc://example.org/video".into())
+                .info(Some(Box::new(info))),
+        );
+        assert_eq!(key(image_request(true, Some(&video))), thumb.clone());
+        assert!(image_request(false, Some(&video)).is_err());
+
+        let video = MessageType::Video(VideoMessageEventContent::plain(
+            "video".into(),
+            "mxc://example.org/video".into(),
+        ));
+        assert!(image_request(true, Some(&video)).is_err());
+
+        let mut info = FileInfo::default();
+        info.thumbnail_source = Some(thumb_src.clone());
+        let file = MessageType::File(
+            FileMessageEventContent::plain("file".into(), "mxc://example.org/file".into())
+                .info(Some(Box::new(info))),
+        );
+        assert_eq!(key(image_request(true, Some(&file))), thumb);
+
+        let file = MessageType::File(FileMessageEventContent::plain(
+            "file".into(),
+            "mxc://example.org/file".into(),
+        ));
+        assert!(image_request(true, Some(&file)).is_err());
+
+        let text = MessageType::Text(TextMessageEventContent::plain("text"));
+        assert!(image_request(false, Some(&text)).is_err());
+        assert!(image_request(true, Some(&text)).is_err());
+        assert!(image_request(false, None).is_err());
+    }
+
+    #[test]
+    fn test_local_filename() {
+        assert_eq!(local_filename("photo.jpg"), "photo.jpg");
+        assert_eq!(local_filename("../outside.jpg"), ".._outside.jpg");
+        assert_eq!(local_filename("..\\outside.jpg"), ".._outside.jpg");
+        assert_eq!(local_filename("a/b\\c"), "a_b_c");
+        assert_eq!(local_filename(".."), "attachment");
+        assert_eq!(local_filename("."), "attachment");
+        assert_eq!(local_filename(""), "attachment");
+        #[cfg(not(windows))]
+        assert_eq!(local_filename("12:30.jpg"), "12:30.jpg");
+
+        #[cfg(windows)]
+        {
+            assert_eq!(local_filename("12:30.jpg"), "12_30.jpg");
+            assert_eq!(local_filename("C:photo.jpg"), "C_photo.jpg");
+            assert_eq!(local_filename("a<b>\"c|d?e*.jpg"), "a_b__c_d_e_.jpg");
+        }
     }
 
     #[test]

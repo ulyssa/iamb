@@ -80,6 +80,15 @@ impl MessageState {
         let msg = info.get_message(&self.id()).ok_or(IambError::NoSelectedMessage)?;
 
         match act {
+            MessageAction::Copy(target) => {
+                #[cfg(feature = "desktop")]
+                let clipboard = &mut store.application.clipboard;
+                #[cfg(not(feature = "desktop"))]
+                let clipboard = &mut ();
+
+                let client = &store.application.worker.client;
+                chat::msg_copy(ctx, client, msg, settings, target, clipboard).await
+            },
             MessageAction::Download(filename, flags) => {
                 chat::msg_download(
                     ctx,

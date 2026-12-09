@@ -111,6 +111,20 @@ pub enum TimelineAction {
     GotoEvent(OwnedEventId),
 }
 
+/// What `:copy` puts into the system clipboard.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CopyTarget {
+    /// The full image attached to an image message.
+    Image,
+
+    /// The thumbnail of an image, video or file message: the one the sender attached, or
+    /// for an unencrypted image without one, a thumbnail made by the homeserver.
+    Thumbnail,
+
+    /// The attachment itself, saved to the downloads directory and copied as a file.
+    File,
+}
+
 /// An action taken against the currently selected message.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MessageAction {
@@ -118,6 +132,9 @@ pub enum MessageAction {
     ///
     /// The [bool] argument indicates whether to skip confirmation for clearing the message bar.
     Cancel(bool),
+
+    /// Copy an attachment of the selected message to the system clipboard.
+    Copy(CopyTarget),
 
     /// Download an attachment to the given path.
     ///
@@ -2630,6 +2647,11 @@ pub struct ChatStore {
 
     /// Notifications that should be dismissed when the user opens the room.
     pub open_notifications: HashMap<OwnedRoomId, Vec<NotificationHandle>>,
+
+    /// Clipboard handle for `:copy`, created on first use and kept, since on X11 the
+    /// contents are served only while a handle exists.
+    #[cfg(feature = "desktop")]
+    pub clipboard: Option<arboard::Clipboard>,
 }
 
 impl ChatStore {
@@ -2660,6 +2682,8 @@ impl ChatStore {
             draw_error: None,
             focused: true,
             open_notifications: Default::default(),
+            #[cfg(feature = "desktop")]
+            clipboard: None,
         };
 
         Ok(store)
