@@ -8,6 +8,7 @@ use modalkit::commands::{CommandError, CommandResult, CommandStep};
 use modalkit::env::vim::command::{CommandContext, CommandDescription, OptionType};
 
 use crate::base::{
+    CopyTarget,
     CreateRoomFlags,
     CreateRoomType,
     DownloadFlags,
@@ -425,6 +426,21 @@ fn iamb_redact(desc: CommandDescription, ctx: &mut ProgContext) -> ProgResult {
     let reason = args.into_iter().next();
     let ract = IambAction::from(MessageAction::Redact(reason, desc.bang));
     let step = CommandStep::Continue(ract.into(), ctx.context.clone());
+
+    return Ok(step);
+}
+
+fn iamb_copy(desc: CommandDescription, ctx: &mut ProgContext) -> ProgResult {
+    let args = desc.arg.strings()?;
+
+    let target = match args.as_slice() {
+        [arg] if arg == "image" => CopyTarget::Image,
+        [arg] if arg == "file" => CopyTarget::File,
+        _ => return Result::Err(CommandError::InvalidArgument),
+    };
+
+    let mact = IambAction::from(MessageAction::Copy(target));
+    let step = CommandStep::Continue(mact.into(), ctx.context.clone());
 
     return Ok(step);
 }
@@ -1182,6 +1198,7 @@ pub fn add_iamb_commands(cmds: &mut ProgramCommands) {
         f: iamb_chats,
     });
     cmds.add_command(ProgramCommand { name: "dms".into(), aliases: vec![], f: iamb_dms });
+    cmds.add_command(ProgramCommand { name: "copy".into(), aliases: vec![], f: iamb_copy });
     cmds.add_command(ProgramCommand {
         name: "download".into(),
         aliases: vec![],
@@ -1947,6 +1964,32 @@ mod tests {
         assert_eq!(res, vec![(act.into(), ctx.clone())]);
 
         let res = cmds.input_cmd("redact Removed Removed", ctx.clone());
+        assert_eq!(res, Err(CommandError::InvalidArgument));
+    }
+
+    #[test]
+    fn test_cmd_copy() {
+        let mut cmds = setup_test_commands();
+        let ctx = EditContext::default();
+
+        let res = cmds.input_cmd("copy image", ctx.clone()).unwrap();
+        let act = IambAction::Message(MessageAction::Copy(CopyTarget::Image));
+        assert_eq!(res, vec![(act.into(), ctx.clone())]);
+
+        let res = cmds.input_cmd("copy file", ctx.clone()).unwrap();
+        let act = IambAction::Message(MessageAction::Copy(CopyTarget::File));
+        assert_eq!(res, vec![(act.into(), ctx.clone())]);
+
+        let res = cmds.input_cmd("copy", ctx.clone());
+        assert_eq!(res, Err(CommandError::InvalidArgument));
+
+        let res = cmds.input_cmd("copy foo", ctx.clone());
+        assert_eq!(res, Err(CommandError::InvalidArgument));
+
+        let res = cmds.input_cmd("copy thumbnail", ctx.clone());
+        assert_eq!(res, Err(CommandError::InvalidArgument));
+
+        let res = cmds.input_cmd("copy image file", ctx.clone());
         assert_eq!(res, Err(CommandError::InvalidArgument));
     }
 

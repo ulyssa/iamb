@@ -217,6 +217,16 @@ impl ChatState {
 
                 Err(UIError::NeedConfirm(prompt))
             },
+            MessageAction::Copy(target) => {
+                #[cfg(feature = "desktop")]
+                let clipboard =
+                    (&mut store.application.clipboard, &mut store.application.copied_file);
+                #[cfg(not(feature = "desktop"))]
+                let clipboard = &mut ();
+
+                let client = &store.application.worker.client;
+                msg_copy(ctx, client, msg, target, clipboard).await
+            },
             MessageAction::Download(filename, flags) => {
                 msg_download(
                     ctx,
@@ -1584,6 +1594,128 @@ fn auto_toggle_focus(
     }
 }
 
+#[cfg(feature = "desktop")]
+fn clipboard_error(err: arboard::Error) -> UIError<IambInfo> {
+    UIError::Failure(format!("Could not use the system clipboard: {err}"))
+}
+
+#[cfg(feature = "desktop")]
+fn open_clipboard(
+    clipboard: &mut Option<arboard::Clipboard>,
+) -> IambResult<&mut arboard::Clipboard> {
+    match clipboard {
+        Some(clipboard) => Ok(clipboard),
+        None => Ok(clipboard.insert(arboard::Clipboard::new().map_err(clipboard_error)?)),
+    }
+}
+
+/// The media, file name and MIME type of an audio, file, image or video attachment.
+#[cfg(feature = "desktop")]
+fn attachment_file(msgtype: Option<&MessageType>) -> Option<(MediaSource, String, mime::Mime)> {
+    let (source, name, mimetype) = match msgtype? {
+        MessageType::Audio(c) => {
+            (&c.source, c.filename(), c.info.as_ref().and_then(|i| i.mimetype.as_deref()))
+        },
+        MessageType::File(c) => {
+            (&c.source, c.filename(), c.info.as_ref().and_then(|i| i.mimetype.as_deref()))
+        },
+        MessageType::Image(c) => {
+            (&c.source, c.filename(), c.info.as_ref().and_then(|i| i.mimetype.as_deref()))
+        },
+        MessageType::Video(c) => {
+            (&c.source, c.filename(), c.info.as_ref().and_then(|i| i.mimetype.as_deref()))
+        },
+        _ => return None,
+    };
+    let mime = mimetype
+        .and_then(|m| m.parse().ok())
+        .unwrap_or(mime::APPLICATION_OCTET_STREAM);
+
+    Some((source.clone(), name.to_owned(), mime))
+}
+
+#[cfg(feature = "desktop")]
+pub async fn msg_copy(
+    ctx: ProgramContext,
+    client: &Client,
+    msg: &Message,
+    target: crate::base::CopyTarget,
+    (clipboard, copied_file): (
+        &mut Option<arboard::Clipboard>,
+        &mut Option<matrix_sdk::media::MediaFileHandle>,
+    ),
+) -> IambResult<Vec<(Action<IambInfo>, EditContext)>> {
+    let msgtype = msg.event.msgtype();
+
+    let info = match target {
+        crate::base::CopyTarget::File => {
+            let Some((source, name, mime)) = attachment_file(msgtype) else {
+                return Err(IambError::NoAttachment.into());
+            };
+            let req = matrix_sdk::media::MediaRequestParameters {
+                source,
+                format: matrix_sdk::media::MediaFormat::File,
+            };
+            let file = client
+                .media()
+                .get_media_file(&req, Some(name.clone()), &mime, true, None)
+                .await
+                .map_err(IambError::from)?;
+
+            open_clipboard(clipboard)?
+                .set()
+                .file_list(&[file.path()])
+                .map_err(clipboard_error)?;
+            // Replacing the handle deletes the file copied before; the clipboard no longer offers it.
+            *copied_file = Some(file);
+            format!("Copied {name} to the clipboard")
+        },
+        crate::base::CopyTarget::Image => {
+            let Some(MessageType::Image(content)) = msgtype else {
+                let msg = "The selected message does not contain an image";
+                return Err(UIError::Failure(msg.into()));
+            };
+            let req = matrix_sdk::media::MediaRequestParameters {
+                source: content.source.clone(),
+                format: matrix_sdk::media::MediaFormat::File,
+            };
+            let bytes = client
+                .media()
+                .get_media_content(&req, true)
+                .await
+                .map_err(IambError::from)?;
+            let image = tokio::task::spawn_blocking(move || image::load_from_memory(&bytes))
+                .await
+                .map_err(|err| UIError::Failure(err.to_string()))?
+                .map_err(IambError::from)?
+                .into_rgba8();
+            let data = arboard::ImageData {
+                width: image.width() as usize,
+                height: image.height() as usize,
+                bytes: image.into_raw().into(),
+            };
+
+            open_clipboard(clipboard)?.set_image(data).map_err(clipboard_error)?;
+            String::from("Image copied to the clipboard")
+        },
+    };
+
+    Ok(vec![(Action::ShowInfoMessage(info.into()), ctx)])
+}
+
+/// Without the `desktop` feature iamb has no access to the system clipboard.
+#[cfg(not(feature = "desktop"))]
+pub async fn msg_copy(
+    _: ProgramContext,
+    _: &Client,
+    _: &Message,
+    _: crate::base::CopyTarget,
+    _: &mut (),
+) -> IambResult<Vec<(Action<IambInfo>, EditContext)>> {
+    let msg = "This build of iamb has no clipboard support";
+    Err(UIError::Failure(msg.into()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1611,6 +1743,40 @@ mod tests {
 
         let text = MessageType::Text(TextMessageEventContent::plain("not a location"));
         assert_eq!(location_geo_uri(&text), None);
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn test_attachment_file() {
+        use matrix_sdk::ruma::events::room::message::{
+            FileInfo,
+            FileMessageEventContent,
+            TextMessageEventContent,
+        };
+
+        let mut info = FileInfo::default();
+        info.mimetype = Some("application/pdf".into());
+        let pdf = MessageType::File(
+            FileMessageEventContent::plain("report.pdf".into(), "mxc://example.org/pdf".into())
+                .info(Some(Box::new(info))),
+        );
+        let (source, name, mime) = attachment_file(Some(&pdf)).unwrap();
+        assert!(
+            matches!(source, MediaSource::Plain(ref u) if u.as_str() == "mxc://example.org/pdf")
+        );
+        assert_eq!(name, "report.pdf");
+        assert_eq!(mime, mime::APPLICATION_PDF);
+
+        // Without info, or with a type that does not parse, the file still copies as bytes.
+        let bare = MessageType::File(FileMessageEventContent::plain(
+            "notes".into(),
+            "mxc://example.org/notes".into(),
+        ));
+        assert_eq!(attachment_file(Some(&bare)).unwrap().2, mime::APPLICATION_OCTET_STREAM);
+
+        let text = MessageType::Text(TextMessageEventContent::plain("text"));
+        assert!(attachment_file(Some(&text)).is_none());
+        assert!(attachment_file(None).is_none());
     }
 
     #[test]

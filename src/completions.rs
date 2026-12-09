@@ -600,6 +600,9 @@ fn complete_cmdarg(
     *cursor = new_cursor;
 
     let mut completions = match cmd.name.as_str() {
+        "copy" if args.len() == 1 => complete_choices(&args[0], &["file", "image"]),
+        "copy" => vec![],
+
         "create" => complete_iamb_create(args),
 
         "follow" => complete_choices(&args[0], &["next", "previous"]),
