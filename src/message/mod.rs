@@ -456,10 +456,10 @@ fn content_html(msgtype: &MessageType) -> Option<StyleTree> {
         let html = html.get_or_insert_with(|| {
             let text = body_cow_content(msgtype).into_owned();
             let text = html::StyleTreeNode::Text(text.into());
-            let text = html::StyleTreeNode::Paragraph(Box::new(text));
             StyleTree { children: vec![text] }
         });
 
+        html.children.insert(0, html::StyleTreeNode::Break);
         html.children.insert(0, html::StyleTreeNode::Text(filename.into()));
 
         if let MessageType::Image(content) = msgtype {
