@@ -93,6 +93,11 @@ impl<'a> TextPrinter<'a> {
         self.width
     }
 
+    /// Returns the number of lines currently in the printer.
+    pub fn lines(&self) -> usize {
+        self.text.lines.len()
+    }
+
     /// Create a new printer with a smaller width.
     pub fn sub(&self, indent: usize) -> Self {
         TextPrinter {
@@ -326,6 +331,11 @@ impl<'a> TextPrinter<'a> {
         let x = self.curr_width as u16;
 
         self.images.push((Arc::clone(image), x, y));
+    }
+
+    /// Insert an image at a specific location e.g. after consuming a subprinter.
+    pub fn insert_image(&mut self, proto: Arc<SlicedProtocol>, x: u16, y: u16) {
+        self.images.push((proto, x, y));
     }
 
     /// Render the contents of this printer as [Text].
