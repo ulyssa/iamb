@@ -510,7 +510,12 @@ impl StyleTreeNode {
                 let mut subp = printer.sub(3);
                 child.print(&mut subp, style);
 
-                for mut line in subp.finish().0 {
+                let (text, images) = subp.finish();
+                printer.commit();
+                for (proto, x, y) in images {
+                    printer.insert_image(proto, x + 3, y + printer.lines() as u16);
+                }
+                for mut line in text {
                     line.spans.insert(0, Span::styled(" ", style));
                     line.spans.insert(0, Span::styled(quote, quote_style));
                     line.spans.insert(0, Span::styled(" ", style));
@@ -589,7 +594,12 @@ impl StyleTreeNode {
                     let mut bullet = bullets.next();
                     child.print(&mut subp, style);
 
-                    for mut line in subp.finish().0 {
+                    let (text, images) = subp.finish();
+                    printer.commit();
+                    for (proto, x, y) in images {
+                        printer.insert_image(proto, x + 3, y + printer.lines() as u16);
+                    }
+                    for mut line in text {
                         let leading = if let Some(bullet) = bullet.take() {
                             Span::styled(bullet, style)
                         } else {
@@ -625,7 +635,12 @@ impl StyleTreeNode {
                     .into(),
                 );
 
-                for mut line in subp.finish().0 {
+                let (text, images) = subp.finish();
+                printer.commit();
+                for (proto, x, y) in images {
+                    printer.insert_image(proto, x + 3, y + printer.lines() as u16);
+                }
+                for mut line in text {
                     line.spans.insert(0, Span::styled(border.vertical_left, style));
                     line.spans.push(Span::styled(border.vertical_right, style));
                     printer.push_line(line);
