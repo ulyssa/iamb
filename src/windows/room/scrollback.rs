@@ -1168,18 +1168,18 @@ impl ScrollActions<ProgramContext, ProgramStore, IambInfo> for ScrollbackState {
 
                 // Stop once the newest message reaches the bottom of the view, rather than
                 // scrolling it up off the screen (vim's Ctrl-E allows that, a chat shouldn't).
-                // Never pull the view back up if it was already further down.
+                // The view can already be further down, e.g. after the window grew taller:
+                // then leave it where it is instead of pulling it back up.
                 if let Some(bottom) = self.bottom_corner(thread, info, settings, previews) {
+                    // A corner without a timestamp (only before the first draw) follows the
+                    // newest message, and sorts after every other corner.
                     let old = &self.viewctx.corner;
-                    let floor = if old.timestamp.is_some() && *old > bottom {
-                        old.clone()
-                    } else {
-                        bottom
+                    let limit = match old.timestamp {
+                        Some(_) => bottom.max(old.clone()),
+                        None => bottom,
                     };
 
-                    if corner > floor {
-                        corner = floor;
-                    }
+                    corner = corner.min(limit);
                 }
             },
             MoveDir2D::Left | MoveDir2D::Right => {
@@ -1786,32 +1786,27 @@ mod tests {
             .unwrap();
         assert_eq!(scrollback.viewctx.corner, MessageCursor::new(MSG4_KEY.clone(), 0));
 
-        // MSG1's last line is now on the bottom row, so we cannot scroll down any further.
+        // MSG1's last line is on the bottom row now, so we cannot scroll down any further.
         scrollback
             .dirscroll(next, ScrollSize::Cell, &1.into(), &ctx, &mut store)
             .unwrap();
         assert_eq!(scrollback.viewctx.corner, MessageCursor::new(MSG4_KEY.clone(), 0));
 
+        // Scroll up two HalfPages (four lines).
+        scrollback
+            .dirscroll(prev, ScrollSize::HalfPage, &2.into(), &ctx, &mut store)
+            .unwrap();
+        assert_eq!(scrollback.viewctx.corner, MessageCursor::new(MSG3_KEY.clone(), 1));
+
+        // Scroll down one HalfPage (two lines).
+        scrollback
+            .dirscroll(next, ScrollSize::HalfPage, &1.into(), &ctx, &mut store)
+            .unwrap();
+        assert_eq!(scrollback.viewctx.corner, MessageCursor::new(MSG3_KEY.clone(), 3));
+
+        // Scrolling down by more than is left also stops at the bottom.
         scrollback
             .dirscroll(next, ScrollSize::Page, &2.into(), &ctx, &mut store)
-            .unwrap();
-        assert_eq!(scrollback.viewctx.corner, MessageCursor::new(MSG4_KEY.clone(), 0));
-
-        // Scroll up two Pages (eight lines), stopping at the first message.
-        scrollback
-            .dirscroll(prev, ScrollSize::Page, &2.into(), &ctx, &mut store)
-            .unwrap();
-        assert_eq!(scrollback.viewctx.corner, MessageCursor::new(MSG2_KEY.clone(), 0));
-
-        // Scroll down two HalfPages (four lines).
-        scrollback
-            .dirscroll(next, ScrollSize::HalfPage, &2.into(), &ctx, &mut store)
-            .unwrap();
-        assert_eq!(scrollback.viewctx.corner, MessageCursor::new(MSG3_KEY.clone(), 2));
-
-        // A big jump down still stops at the bottom.
-        scrollback
-            .dirscroll(next, ScrollSize::Page, &5.into(), &ctx, &mut store)
             .unwrap();
         assert_eq!(scrollback.viewctx.corner, MessageCursor::new(MSG4_KEY.clone(), 0));
     }
@@ -1821,39 +1816,57 @@ mod tests {
         let mut store = mock_store().await;
         let mut scrollback = ScrollbackState::new(TEST_ROOM1_ID.clone(), None);
         let ctx = ProgramContext::default();
+
+        let prev = MoveDir2D::Up;
         let next = MoveDir2D::Down;
 
         // Skip rendering typing notices.
         store.application.settings.tunables.typing_notice_display = false;
 
-        // A window tall enough for all ten lines of the conversation.
+        // In a window tall enough to show all eleven lines of the conversation (see the
+        // rendering in test_dirscroll), there's nowhere to scroll down to.
         let area = Rect::new(0, 0, 60, 20);
         let mut buffer = Buffer::empty(area);
         scrollback.draw(area, &mut buffer, true, &mut store);
         assert_eq!(scrollback.viewctx.corner, MessageCursor::new(MSG2_KEY.clone(), 0));
 
-        // Everything is already on screen, so scrolling down doesn't move the view.
         scrollback
             .dirscroll(next, ScrollSize::Cell, &1.into(), &ctx, &mut store)
             .unwrap();
         assert_eq!(scrollback.viewctx.corner, MessageCursor::new(MSG2_KEY.clone(), 0));
 
-        scrollback
-            .dirscroll(next, ScrollSize::Page, &3.into(), &ctx, &mut store)
-            .unwrap();
-        assert_eq!(scrollback.viewctx.corner, MessageCursor::new(MSG2_KEY.clone(), 0));
-
-        // In a window four lines tall, the bottom is at the start of MSG4, but if the view is
-        // already further down than that, scrolling down doesn't pull it back up.
+        // In a window four lines tall, scroll up a Page. That also moves the cursor off the
+        // newest message, so the view stops following the bottom when it's redrawn.
         let area = Rect::new(0, 0, 60, 5);
         let mut buffer = Buffer::empty(area);
         scrollback.draw(area, &mut buffer, true, &mut store);
-        scrollback.viewctx.corner = MessageCursor::new(MSG1_KEY.clone(), 1);
+        assert_eq!(scrollback.viewctx.dimensions, (60, 4));
+
+        scrollback
+            .dirscroll(prev, ScrollSize::Page, &1.into(), &ctx, &mut store)
+            .unwrap();
+        assert_eq!(scrollback.viewctx.corner, MessageCursor::new(MSG3_KEY.clone(), 1));
+        assert_ne!(scrollback.cursor, MessageCursor::latest());
+
+        // Scroll back down by more than is left: the view stops at the bottom.
+        scrollback
+            .dirscroll(next, ScrollSize::Page, &2.into(), &ctx, &mut store)
+            .unwrap();
+        assert_eq!(scrollback.viewctx.corner, MessageCursor::new(MSG4_KEY.clone(), 0));
+
+        // Make the window two lines taller (the bottom row now holds the "jump to recent" line
+        // instead of the typing notice): the view keeps its place, with two empty rows below the
+        // conversation. Scrolling down leaves it there rather than moving it back up.
+        let area = Rect::new(0, 0, 60, 7);
+        let mut buffer = Buffer::empty(area);
+        scrollback.draw(area, &mut buffer, true, &mut store);
+        assert_eq!(scrollback.viewctx.dimensions, (60, 6));
+        assert_eq!(scrollback.viewctx.corner, MessageCursor::new(MSG4_KEY.clone(), 0));
 
         scrollback
             .dirscroll(next, ScrollSize::Cell, &1.into(), &ctx, &mut store)
             .unwrap();
-        assert_eq!(scrollback.viewctx.corner, MessageCursor::new(MSG1_KEY.clone(), 1));
+        assert_eq!(scrollback.viewctx.corner, MessageCursor::new(MSG4_KEY.clone(), 0));
     }
 
     #[tokio::test]
