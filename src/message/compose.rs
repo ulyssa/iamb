@@ -1,6 +1,7 @@
 //! Code for converting composed messages into content to send to the homeserver.
 use std::sync::Arc;
 
+use comrak::html::escape;
 use comrak::options::{BrokenLinkReference, Options};
 use comrak::{ResolvedReference, markdown_to_html};
 use matrix_sdk::ruma::events::room::message::{EmoteMessageEventContent, TextMessageEventContent};
@@ -172,6 +173,26 @@ fn not_markdown(input: &str) -> bool {
     input.chars().all(not_markdown_char)
 }
 
+/// Check whether the generated HTML is just the input text with paragraphs and line breaks.
+///
+/// Anything that Markdown processing changed, including whitespace within the text, makes
+/// this return `false`.
+fn is_unformatted(input: &str, html: &str) -> bool {
+    let mut escaped = String::new();
+
+    if escape(&mut escaped, input.trim_end()).is_err() {
+        return false;
+    }
+
+    let plain = escaped
+        .split("\n\n")
+        .map(|para| format!("<p>{}</p>\n", para.replace('\n', "<br />\n")))
+        .collect::<String>();
+
+    plain == html
+}
+
+/// Convert the input to HTML, or return `None` if it doesn't contain any formatting.
 fn text_to_html(input: &str) -> Option<String> {
     if not_markdown(input) {
         return None;
@@ -184,7 +205,9 @@ fn text_to_html(input: &str) -> Option<String> {
     options.extension.table = true;
     options.parse.broken_link_callback = Some(Arc::new(broken_link_handler));
     options.render.hardbreaks = true;
-    markdown_to_html(input, &options).into()
+    let html = markdown_to_html(input, &options);
+
+    (!is_unformatted(input, &html)).then_some(html)
 }
 
 fn text_to_message_content(input: Cow<'_, str>) -> TextMessageEventContent {
@@ -420,6 +443,51 @@ pub mod tests {
         let content = text_to_message_content(input.into());
         assert_eq!(content.body, input);
         assert!(content.formatted.is_none());
+    }
+
+    #[test]
+    fn test_no_formatted_body_when_markdown_changes_nothing() {
+        let inputs = [
+            "hello, world.",
+            "hello, world. \n",
+            "how are you? (fine!)",
+            "a < b & c > \"d\"",
+            "1.5 * 2 = 3, snake_case @ 10:30",
+            "first line,\nsecond line.\n",
+            "one, two.\n\nthree;\nfour!\n",
+        ];
+
+        for input in inputs {
+            let content = text_to_message_content(input.into());
+            assert_eq!(content.body, input);
+            assert!(content.formatted.is_none(), "{input:?}: {:?}", content.formatted);
+        }
+
+        let MessageType::Emote(content) =
+            text_to_message("/me waves.".into(), Default::default()).msgtype
+        else {
+            panic!("Expected MessageType::Emote");
+        };
+        assert_eq!(content.body, "waves.");
+        assert!(content.formatted.is_none(), "{:?}", content.formatted);
+    }
+
+    #[test]
+    fn test_formatted_body_when_markdown_changes_text() {
+        let inputs = [
+            ("\\*not bold\\*", "<p>*not bold*</p>\n"),
+            ("&amp;", "<p>&amp;</p>\n"),
+            ("ok :heart:", "<p>ok \u{2764}\u{FE0F}</p>\n"),
+            ("1. item", "<ol>\n<li>item</li>\n</ol>\n"),
+            ("> quote", "<blockquote>\n<p>quote</p>\n</blockquote>\n"),
+            ("one.\n\n---\n\ntwo.", "<p>one.</p>\n<hr />\n<p>two.</p>\n"),
+        ];
+
+        for (input, html) in inputs {
+            let content = text_to_message_content(input.into());
+            assert_eq!(content.body, input);
+            assert_eq!(content.formatted.unwrap().body, html);
+        }
     }
 
     #[test]
