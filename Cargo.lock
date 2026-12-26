@@ -2382,6 +2382,7 @@ dependencies = [
  "dirs 7.0.0",
  "edit",
  "emojis",
+ "eyeball-im",
  "feruca",
  "futures",
  "gethostname",
