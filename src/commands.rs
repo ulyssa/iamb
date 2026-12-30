@@ -415,6 +415,17 @@ fn iamb_unpin(desc: CommandDescription, ctx: &mut ProgContext) -> ProgResult {
     return Ok(step);
 }
 
+fn iamb_preview(desc: CommandDescription, ctx: &mut ProgContext) -> ProgResult {
+    if !desc.arg.text.is_empty() {
+        return Result::Err(CommandError::InvalidArgument);
+    }
+
+    let mact = IambAction::from(MessageAction::Preview);
+    let step = CommandStep::Continue(mact.into(), ctx.context.clone());
+
+    return Ok(step);
+}
+
 fn iamb_redact(desc: CommandDescription, ctx: &mut ProgContext) -> ProgResult {
     let args = desc.arg.strings()?;
 
@@ -1238,6 +1249,11 @@ pub fn add_iamb_commands(cmds: &mut ProgramCommands) {
         f: iamb_pinned,
     });
     cmds.add_command(ProgramCommand {
+        name: "preview".into(),
+        aliases: vec![],
+        f: iamb_preview,
+    });
+    cmds.add_command(ProgramCommand {
         name: "redact".into(),
         aliases: vec![],
         f: iamb_redact,
@@ -1970,6 +1986,19 @@ mod tests {
         assert_eq!(res, Err(CommandError::InvalidArgument));
 
         let res = cmds.input_cmd("unpin foo", ctx.clone());
+        assert_eq!(res, Err(CommandError::InvalidArgument));
+    }
+
+    #[test]
+    fn test_cmd_preview() {
+        let mut cmds = setup_test_commands();
+        let ctx = EditContext::default();
+
+        let res = cmds.input_cmd("preview", ctx.clone()).unwrap();
+        let act = IambAction::Message(MessageAction::Preview);
+        assert_eq!(res, vec![(act.into(), ctx.clone())]);
+
+        let res = cmds.input_cmd("preview foo", ctx.clone());
         assert_eq!(res, Err(CommandError::InvalidArgument));
     }
 

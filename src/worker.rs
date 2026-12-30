@@ -1252,6 +1252,7 @@ pub enum WorkerTask {
     StartPersistentTokenTask(UnboundedSender<WorkerTask>),
     TypingNotice(OwnedRoomId),
     LoadImage(MediaSource, PreviewKind, Size, Arc<Picker>, Arc<Semaphore>),
+    LoadPopupImage(u64, MediaSource, Arc<Picker>, Arc<Semaphore>),
 }
 
 impl Debug for WorkerTask {
@@ -1314,6 +1315,14 @@ impl Debug for WorkerTask {
                     .field(source)
                     .field(kind)
                     .field(size)
+                    .field(&format_args!("_"))
+                    .field(&format_args!("_"))
+                    .finish()
+            },
+            WorkerTask::LoadPopupImage(id, source, _, _) => {
+                f.debug_tuple("WorkerTask::LoadPopupImage")
+                    .field(id)
+                    .field(source)
                     .field(&format_args!("_"))
                     .field(&format_args!("_"))
                     .finish()
@@ -1598,6 +1607,18 @@ impl Requester {
             .send(WorkerTask::LoadImage(source, kind, size, picker, permits))
             .unwrap();
     }
+
+    pub fn load_popup_image(
+        &self,
+        id: u64,
+        source: MediaSource,
+        picker: Arc<Picker>,
+        permits: Arc<Semaphore>,
+    ) {
+        self.tx
+            .send(WorkerTask::LoadPopupImage(id, source, picker, permits))
+            .unwrap();
+    }
 }
 
 pub struct ClientWorker {
@@ -1711,6 +1732,17 @@ impl ClientWorker {
                     picker,
                     permits,
                     size,
+                ));
+            },
+            WorkerTask::LoadPopupImage(id, source, picker, permits) => {
+                assert!(self.initialized);
+                tokio::spawn(crate::preview::load_popup_image(
+                    self.store.clone().unwrap(),
+                    self.client.media(),
+                    id,
+                    source,
+                    picker,
+                    permits,
                 ));
             },
             WorkerTask::SaveTokens => {

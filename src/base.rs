@@ -138,6 +138,9 @@ pub enum MessageAction {
     /// Pin a message to the room.
     Pin,
 
+    /// Preview an image from the selected message in the terminal.
+    Preview,
+
     /// Redact a message, with an optional reason.
     ///
     /// The [bool] argument indicates whether to skip confirmation.
