@@ -1178,13 +1178,19 @@ async fn run(
 
     // And finally, start running the terminal UI.
     tracing::debug!("creating application");
+    #[cfg(feature = "desktop")]
+    let cleanup = store.clone();
     let mut application = Application::new(settings, store, initial_room)
         .await
         .inspect_err(|_| restore_tty(enable_enhanced_keys, enable_mouse))?;
-    application
-        .run()
-        .await
-        .inspect_err(|_| restore_tty(enable_enhanced_keys, enable_mouse))?;
+    let res = application.run().await;
+
+    // The client's event handlers keep the store alive past this point, so the file
+    // `:copy file` left on disk is only removed by dropping its handle here.
+    #[cfg(feature = "desktop")]
+    drop(cleanup.lock().await.application.copied_file.take());
+
+    res.inspect_err(|_| restore_tty(enable_enhanced_keys, enable_mouse))?;
 
     // Clean up the terminal on exit.
     restore_tty(enable_enhanced_keys, enable_mouse);

@@ -2373,6 +2373,7 @@ name = "iamb"
 version = "0.14.0-alpha.1"
 dependencies = [
  "anyhow",
+ "arboard",
  "bitflags 2.13.2",
  "chrono",
  "clap",
