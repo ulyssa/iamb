@@ -313,6 +313,15 @@ impl Application {
         }
 
         let theme = store.application.settings.theme.clone();
+        let filter = store
+            .application
+            .settings
+            .tunables
+            .image_preview
+            .protocol
+            .filter
+            .unwrap_or(ratatui_image::FilterType::Triangle);
+        let mut popup_open = false;
 
         term.draw(|f| {
             let area = f.area();
@@ -343,6 +352,12 @@ impl Application {
                 .focus(focused);
             f.render_stateful_widget(screen, area, sstate);
 
+            if let Some(popup) = store.application.previews.popup_mut() {
+                popup_open = true;
+                popup.render(area, f.buffer_mut(), &theme, filter);
+                return;
+            }
+
             if hide_cursor {
                 return;
             }
@@ -367,7 +382,7 @@ impl Application {
                 f.set_cursor_position((cx, cy));
             }
         })?;
-        if sstate.hide_term_cursor() {
+        if popup_open || sstate.hide_term_cursor() {
             term.hide_cursor()?;
         }
 
@@ -376,10 +391,20 @@ impl Application {
 
     async fn step(&mut self) -> Result<TerminalKey, std::io::Error> {
         loop {
-            self.redraw(self.dirty, self.store.clone().lock().await.deref_mut())?;
+            let popup_loading = {
+                let mut locked = self.store.clone().lock_owned().await;
+                self.redraw(self.dirty, locked.deref_mut())?;
+                locked.application.previews.is_popup_loading()
+            };
             self.dirty = false;
 
-            if !poll(Duration::from_secs(1))? {
+            let timeout = if popup_loading {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_secs(1)
+            };
+
+            if !poll(timeout)? {
                 // Redraw in case there's new messages to show.
                 continue;
             }
@@ -406,6 +431,10 @@ impl Application {
                     let ctx = ProgramContext::default();
                     let mut store = self.store.lock().await;
 
+                    if store.application.previews.has_popup() {
+                        continue;
+                    }
+
                     match self.screen.scroll(&style, &ctx, store.deref_mut()) {
                         Ok(None) => {},
                         Ok(Some(info)) => {
@@ -429,13 +458,19 @@ impl Application {
                     self.focused = false;
                 },
                 Event::Resize(_, _) => {
-                    // We'll redraw for the new size next time step() is called.
+                    if self.store.lock().await.application.previews.has_popup() {
+                        self.dirty = true;
+                    }
                 },
                 Event::Paste(s) => {
                     let act = InsertTextAction::Transcribe(s, MoveDir1D::Previous, 1.into());
                     let act = EditorAction::from(act);
                     let ctx = ProgramContext::default();
                     let mut store = self.store.lock().await;
+
+                    if store.application.previews.has_popup() {
+                        continue;
+                    }
 
                     match self.screen.editor_command(&act, &ctx, store.deref_mut()) {
                         Ok(None) => {},
@@ -967,10 +1002,22 @@ impl Application {
         self.terminal.clear()?;
 
         let store = self.store.clone();
+        let esc = "<Esc>".parse::<TerminalKey>().unwrap();
 
         tracing::info!("starting main loop");
         while self.screen.tabs() != 0 {
             let key = self.step().await?;
+
+            {
+                let mut locked = store.lock().await;
+                if locked.application.previews.has_popup() {
+                    if key == esc {
+                        locked.application.previews.close_popup();
+                        self.dirty = true;
+                    }
+                    continue;
+                }
+            }
 
             self.bindings.input_key(key);
 
@@ -978,7 +1025,13 @@ impl Application {
             let mut keyskip = false;
 
             while let Some((action, ctx)) = self.action_pop(keyskip) {
-                match self.action_run(action, ctx, locked.deref_mut()).await {
+                let had_popup = locked.application.previews.has_popup();
+                let res = self.action_run(action, ctx, locked.deref_mut()).await;
+                if !had_popup && locked.application.previews.has_popup() {
+                    self.dirty = true;
+                }
+
+                match res {
                     Ok(None) => {
                         // Continue processing.
                         continue;

@@ -1115,6 +1115,18 @@ impl Message {
         }
     }
 
+    /// Return the primary previewable image in this message, along with an optional label.
+    pub fn preview_image(&self) -> Option<(MediaSource, Option<String>)> {
+        if let Some(MessageType::Image(content)) = self.event.msgtype() {
+            return Some((content.source.clone(), Some(content.filename().to_owned())));
+        }
+
+        self.image_previews()
+            .into_iter()
+            .find(|(_, kind)| *kind != PreviewKind::Emoji)
+            .map(|(source, _)| (source.clone(), None))
+    }
+
     fn get_render_style(&self, selected: bool, settings: &ApplicationSettings) -> Style {
         let mut style = self.event.message_style(settings);
 
@@ -2214,5 +2226,65 @@ pub mod tests {
         settings.tunables.date_format = "%Y-%m-%d".to_string();
         let date = ts.show_date(&settings);
         assert_eq!(date.content.as_ref(), dt.format("%Y-%m-%d").to_string());
+    }
+
+    #[test]
+    fn test_preview_image() {
+        use matrix_sdk::media::UniqueKey;
+        use matrix_sdk::ruma::OwnedMxcUri;
+        use matrix_sdk::ruma::events::room::message::{
+            FileMessageEventContent,
+            ImageMessageEventContent,
+        };
+
+        let plain = mock_message1();
+        assert!(plain.preview_image().is_none());
+
+        let file = RoomMessageEventContent::new(MessageType::File(FileMessageEventContent::plain(
+            "report.pdf".into(),
+            OwnedMxcUri::from("mxc://example.org/file"),
+        )));
+        let msg = mock_room1_message(file, TEST_USER1.clone(), MSG1_KEY.clone());
+        assert!(msg.preview_image().is_none());
+
+        let mxc = OwnedMxcUri::from("mxc://example.org/photo");
+        let img = RoomMessageEventContent::new(MessageType::Image(
+            ImageMessageEventContent::plain("cat.png".into(), mxc.clone()),
+        ));
+        let msg = mock_room1_message(img, TEST_USER1.clone(), MSG1_KEY.clone());
+        let (src, label) = msg.preview_image().expect("image message should be previewable");
+        assert_eq!(src.unique_key(), MediaSource::Plain(mxc).unique_key());
+        assert_eq!(label.as_deref(), Some("cat.png"));
+
+        let html_img = RoomMessageEventContent::text_html(
+            "check this out",
+            r#"<img src="mxc://example.org/inline">"#,
+        );
+        let msg = mock_room1_message(html_img, TEST_USER1.clone(), MSG2_KEY.clone());
+        let (src, label) = msg.preview_image().expect("html image should be previewable");
+        assert_eq!(
+            src.unique_key(),
+            MediaSource::Plain(OwnedMxcUri::from("mxc://example.org/inline")).unique_key()
+        );
+        assert_eq!(label, None);
+
+        let html_emote = RoomMessageEventContent::text_html(
+            ":wave:",
+            r#"<img data-mx-emoticon src="mxc://example.org/emote" alt="wave">"#,
+        );
+        let msg = mock_room1_message(html_emote, TEST_USER1.clone(), MSG3_KEY.clone());
+        assert!(msg.preview_image().is_none());
+
+        let html_mixed = RoomMessageEventContent::text_html(
+            ":wave: images",
+            r#"<img data-mx-emoticon src="mxc://example.org/emote"><img src="mxc://example.org/first"><img src="mxc://example.org/second">"#,
+        );
+        let msg = mock_room1_message(html_mixed, TEST_USER1.clone(), MSG4_KEY.clone());
+        let (src, label) = msg.preview_image().expect("should skip emote and pick first image");
+        assert_eq!(
+            src.unique_key(),
+            MediaSource::Plain(OwnedMxcUri::from("mxc://example.org/first")).unique_key()
+        );
+        assert_eq!(label, None);
     }
 }

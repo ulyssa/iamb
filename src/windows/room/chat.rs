@@ -279,6 +279,10 @@ impl ChatState {
 
                 msg_pin(pin, msg, self.id(), &store.application.worker, settings).await
             },
+            MessageAction::Preview => {
+                let preview = msg.preview_image();
+                msg_preview(preview, store)
+            },
             MessageAction::Redact(reason, skip_confirm) => {
                 msg_redact(msg, &store.application.worker, self.id(), reason, skip_confirm).await
             },
@@ -773,6 +777,23 @@ pub async fn msg_download(
     }
 
     Err(IambError::NoAttachment.into())
+}
+
+pub fn msg_preview(
+    preview: Option<(MediaSource, Option<String>)>,
+    store: &mut ProgramStore,
+) -> IambResult<Vec<(Action<IambInfo>, EditContext)>> {
+    let Some((source, label)) = preview else {
+        let msg = "Selected message does not contain an image";
+        return Err(UIError::Failure(msg.into()));
+    };
+
+    store
+        .application
+        .previews
+        .open_popup(source, label, &store.application.worker);
+
+    Ok(vec![])
 }
 
 pub async fn msg_react(
@@ -1838,5 +1859,49 @@ mod tests {
         );
         assert_eq!(focused, RoomFocus::MessageBar);
         assert_eq!(res, Some(move_line!(MoveDir1D::Next, 2)));
+    }
+
+    #[tokio::test]
+    async fn test_msg_preview_error_and_open() {
+        use matrix_sdk::media::UniqueKey;
+        use matrix_sdk::ruma::OwnedMxcUri;
+        use tokio::sync::mpsc::unbounded_channel;
+
+        use crate::worker::WorkerTask;
+
+        let mut store = mock_store().await;
+        let (tx, mut rx) = unbounded_channel();
+        store.application.worker.tx = tx;
+
+        let err = msg_preview(None, &mut store).unwrap_err();
+        assert!(err.to_string().contains("Selected message does not contain an image"));
+        assert!(!store.application.previews.has_popup());
+        assert!(rx.try_recv().is_err());
+
+        let first = MediaSource::Plain(OwnedMxcUri::from("mxc://example.org/first"));
+        let res = msg_preview(Some((first.clone(), Some("first.png".into()))), &mut store);
+        assert!(res.is_ok());
+        assert!(store.application.previews.has_popup());
+        assert!(store.application.previews.is_popup_loading());
+
+        match rx.try_recv().expect("first preview should enqueue worker task") {
+            WorkerTask::LoadPopupImage(id, src, _, _) => {
+                assert_eq!(id, 0);
+                assert_eq!(src.unique_key(), first.unique_key());
+            },
+            other => panic!("unexpected worker task: {other:?}"),
+        }
+
+        let second = MediaSource::Plain(OwnedMxcUri::from("mxc://example.org/second"));
+        let res = msg_preview(Some((second.clone(), None)), &mut store);
+        assert!(res.is_ok());
+
+        match rx.try_recv().expect("second preview should enqueue worker task") {
+            WorkerTask::LoadPopupImage(id, src, _, _) => {
+                assert_eq!(id, 1);
+                assert_eq!(src.unique_key(), second.unique_key());
+            },
+            other => panic!("unexpected worker task: {other:?}"),
+        }
     }
 }

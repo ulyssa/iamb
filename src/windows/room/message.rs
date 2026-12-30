@@ -104,6 +104,10 @@ impl MessageState {
                     .await
             },
             MessageAction::Pin => chat::msg_pin(true, msg, self.room_id(), worker, settings).await,
+            MessageAction::Preview => {
+                let preview = msg.preview_image();
+                chat::msg_preview(preview, store)
+            },
             MessageAction::Unpin => {
                 chat::msg_pin(false, msg, self.room_id(), worker, settings).await
             },
@@ -433,23 +437,25 @@ impl StatefulWidget for MessageWidget<'_> {
             y += item.show(false, viewctx, self.store).lines.len() as u16;
         }
 
-        for (backend, msg_x, msg_y) in previews {
-            let x = msg_x + area.left();
-            let y = msg_y as i16 - scrolled_lines as i16 + area.top() as i16;
-            if backend.size().height as i16 + y >= area.top() as i16 {
-                let hidden_lines = (area.top() as i16 - y).max(0);
+        if !self.store.application.previews.has_popup() {
+            for (backend, msg_x, msg_y) in previews {
+                let x = msg_x + area.left();
+                let y = msg_y as i16 - scrolled_lines as i16 + area.top() as i16;
+                if backend.size().height as i16 + y >= area.top() as i16 {
+                    let hidden_lines = (area.top() as i16 - y).max(0);
 
-                let position = SignedPosition { x: 0, y: -hidden_lines };
-                let image_widget = SlicedImage::new(&backend, position);
-                let mut rect: Rect = backend.size().into();
-                rect.x = x;
-                rect.y = (y + hidden_lines) as u16;
+                    let position = SignedPosition { x: 0, y: -hidden_lines };
+                    let image_widget = SlicedImage::new(&backend, position);
+                    let mut rect: Rect = backend.size().into();
+                    rect.x = x;
+                    rect.y = (y + hidden_lines) as u16;
 
-                rect.height -= hidden_lines as u16;
+                    rect.height -= hidden_lines as u16;
 
-                let rect = rect.intersection(area);
-                if !rect.is_empty() {
-                    image_widget.render(rect, buffer);
+                    let rect = rect.intersection(area);
+                    if !rect.is_empty() {
+                        image_widget.render(rect, buffer);
+                    }
                 }
             }
         }

@@ -1468,23 +1468,25 @@ impl StatefulWidget for Scrollback<'_> {
         let msg_width = Message::message_column_width(&state.viewctx, settings);
 
         // Render image previews after all text lines have been drawn, as the render might draw below the current
-        // line.
-        for (x, y, backend) in image_previews {
-            if backend.size().height as i16 + y >= area.top() as i16 {
-                let hidden_lines = (area.top() as i16 - y).max(0);
+        // line. Skip while a popup image is open so background graphics cannot overlap it.
+        if !previews.has_popup() {
+            for (x, y, backend) in image_previews {
+                if backend.size().height as i16 + y >= area.top() as i16 {
+                    let hidden_lines = (area.top() as i16 - y).max(0);
 
-                let position = SignedPosition { x: 0, y: -hidden_lines };
-                let image_widget = SlicedImage::new(&backend, position);
-                let mut rect: Rect = backend.size().into();
-                rect.x = x;
-                rect.y = (y + hidden_lines) as u16;
+                    let position = SignedPosition { x: 0, y: -hidden_lines };
+                    let image_widget = SlicedImage::new(&backend, position);
+                    let mut rect: Rect = backend.size().into();
+                    rect.x = x;
+                    rect.y = (y + hidden_lines) as u16;
 
-                rect.height -= hidden_lines as u16;
-                rect.width = rect.width.min(msg_width as u16);
+                    rect.height -= hidden_lines as u16;
+                    rect.width = rect.width.min(msg_width as u16);
 
-                let rect = rect.intersection(area);
-                if !rect.is_empty() {
-                    image_widget.render(rect, buf);
+                    let rect = rect.intersection(area);
+                    if !rect.is_empty() {
+                        image_widget.render(rect, buf);
+                    }
                 }
             }
         }
