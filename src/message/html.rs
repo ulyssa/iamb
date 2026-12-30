@@ -1940,6 +1940,23 @@ pub mod tests {
     }
 
     #[test]
+    fn test_pre_tag_blank_lines() {
+        let info = mock_room();
+        let settings = mock_settings();
+        let s = "<pre><code>let a = 1;\n\nlet b = 2;\n</code></pre>\n";
+        let tree = parse_matrix_html(s);
+        let text = tree.to_text(14, Style::default(), &settings, &info);
+        let lines = text.lines.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(lines, vec![
+            "┌────────────┐",
+            "│let a = 1;  │",
+            "│            │",
+            "│let b = 2;  │",
+            "└────────────┘",
+        ]);
+    }
+
+    #[test]
     fn test_deeply_nested_elements() {
         let info = mock_room();
         let settings = mock_settings();

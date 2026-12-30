@@ -27,6 +27,8 @@ pub struct TextPrinter<'a> {
     curr_spans: Vec<Span<'a>>,
     curr_width: usize,
     literal: bool,
+    /// Whether the last line was ended because its text filled the whole width.
+    filled: bool,
 
     pub(super) settings: &'a ApplicationSettings,
     pub(super) info: &'a RoomInfo,
@@ -52,6 +54,7 @@ impl<'a> TextPrinter<'a> {
             curr_spans: vec![],
             curr_width: 0,
             literal: false,
+            filled: false,
             settings,
             info,
             previews,
@@ -110,6 +113,7 @@ impl<'a> TextPrinter<'a> {
             curr_spans: vec![],
             curr_width: 0,
             literal: self.literal,
+            filled: false,
             settings: self.settings,
             info: self.info,
             previews: self.previews,
@@ -129,7 +133,26 @@ impl<'a> TextPrinter<'a> {
 
     fn push(&mut self) {
         self.curr_width = 0;
+        self.filled = false;
         self.text.lines.push(Line::from(std::mem::take(&mut self.curr_spans)));
+    }
+
+    /// If the current line has no space left, start a new one.
+    fn push_filled(&mut self) {
+        if self.curr_width == self.width {
+            self.push();
+            self.filled = true;
+        }
+    }
+
+    /// End the current line at a newline in literal text, keeping blank lines.
+    fn push_newline(&mut self) {
+        if self.curr_width == 0 && std::mem::take(&mut self.filled) {
+            // The line that this newline ends was already pushed when it became full.
+            return;
+        }
+
+        self.push_break();
     }
 
     /// Start a new line.
@@ -207,10 +230,8 @@ impl<'a> TextPrinter<'a> {
             self.commit();
         }
 
-        if self.curr_width == self.width {
-            // If the last bit fills the full line, start a new one.
-            self.push();
-        }
+        // If the last bit fills the full line, start a new one.
+        self.push_filled();
     }
 
     /// Push a [Span] that isn't allowed to break across lines.
@@ -242,7 +263,7 @@ impl<'a> TextPrinter<'a> {
         for mut word in UnicodeSegmentation::split_word_bounds(s) {
             if let "\n" | "\r\n" = word {
                 if self.literal {
-                    self.commit();
+                    self.push_newline();
                     continue;
                 }
 
@@ -288,10 +309,8 @@ impl<'a> TextPrinter<'a> {
             self.curr_width += sw;
         }
 
-        if self.curr_width == self.width {
-            // If the last bit fills the full line, start a new one.
-            self.push();
-        }
+        // If the last bit fills the full line, start a new one.
+        self.push_filled();
     }
 
     /// Push a [Line] into the printer.
@@ -377,5 +396,35 @@ pub mod tests {
             .map(|line| line.spans.iter().map(|span| span.content.as_ref()).collect())
             .collect();
         assert_eq!(lines, vec!["a", "世", "b"]);
+    }
+
+    #[test]
+    fn test_push_str_literal_blank_lines() {
+        let settings = mock_settings();
+        let info = mock_room();
+        let print = |strs: &[&'static str]| -> Vec<String> {
+            let mut printer =
+                TextPrinter::new(4, Style::default(), &settings, &info, None).literal(true);
+            for s in strs {
+                printer.push_str(s, Style::default());
+            }
+            let text = printer.finish().0;
+            text.lines.iter().map(ToString::to_string).collect()
+        };
+
+        assert_eq!(print(&["a\n\nb\n"]), vec!["a   ", "    ", "b   "]);
+        assert_eq!(print(&["a\r\n\r\n\r\nb"]), vec!["a   ", "    ", "    ", "b   "]);
+        assert_eq!(print(&["a\n", "\n", "b"]), vec!["a   ", "    ", "b   "]);
+
+        // A newline after a line that fills the whole width doesn't add a blank line.
+        assert_eq!(print(&["abcd\nb"]), vec!["abcd", "b   "]);
+        assert_eq!(print(&["abcd", "\nb"]), vec!["abcd", "b   "]);
+        assert_eq!(print(&["abcdefgh\nb"]), vec!["abcd", "efgh", "b   "]);
+
+        // But the ones after it do.
+        assert_eq!(print(&["abcd\n\nb"]), vec!["abcd", "    ", "b   "]);
+        assert_eq!(print(&["abcd", "\n\nb"]), vec!["abcd", "    ", "b   "]);
+        assert_eq!(print(&["abcdefgh\n\nb"]), vec!["abcd", "efgh", "    ", "b   "]);
+        assert_eq!(print(&["abcd", "e\n\nb"]), vec!["abcd", "e   ", "    ", "b   "]);
     }
 }
