@@ -1107,13 +1107,6 @@ async fn login_normal(
     login(worker, settings).await?;
     println!("* Syncing...");
 
-    // Only subscribe after the encryption session has been restored.
-    worker
-        .client
-        .event_cache()
-        .subscribe()
-        .expect("Failed to start event cache");
-
     worker.spawn_sync()?;
     worker.setup_persistent_tokens();
     worker::do_first_sync(&worker.client, store)

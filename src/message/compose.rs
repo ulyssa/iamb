@@ -24,10 +24,7 @@ fn broken_link_handler(link: BrokenLinkReference<'_>) -> Option<ResolvedReferenc
         return None;
     };
 
-    Some(ResolvedReference {
-        url: uri.to_string(),
-        title: link.normalized.to_string(),
-    })
+    Some(ResolvedReference::new(uri.to_string(), link.normalized))
 }
 
 #[derive(Clone, Debug, Default)]

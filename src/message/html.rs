@@ -511,7 +511,12 @@ impl StyleTreeNode {
                 let mut subp = printer.sub(3);
                 child.print(&mut subp, style);
 
-                for mut line in subp.finish().0 {
+                let (text, images) = subp.finish();
+                printer.commit();
+                for (proto, x, y) in images {
+                    printer.insert_image(proto, x + 3, y + printer.lines() as u16);
+                }
+                for mut line in text {
                     line.spans.insert(0, Span::styled(" ", style));
                     line.spans.insert(0, Span::styled(quote, quote_style));
                     line.spans.insert(0, Span::styled(" ", style));
@@ -596,7 +601,12 @@ impl StyleTreeNode {
                     let mut bullet = bullets.next();
                     child.print(&mut subp, style);
 
-                    for mut line in subp.finish().0 {
+                    let (text, images) = subp.finish();
+                    printer.commit();
+                    for (proto, x, y) in images {
+                        printer.insert_image(proto, x + 3, y + printer.lines() as u16);
+                    }
+                    for mut line in text {
                         let leading = if let Some(bullet) = bullet.take() {
                             Span::styled(bullet, style)
                         } else {
@@ -632,7 +642,12 @@ impl StyleTreeNode {
                     .into(),
                 );
 
-                for mut line in subp.finish().0 {
+                let (text, images) = subp.finish();
+                printer.commit();
+                for (proto, x, y) in images {
+                    printer.insert_image(proto, x + 3, y + printer.lines() as u16);
+                }
+                for mut line in text {
                     line.spans.insert(0, Span::styled(border.vertical_left, style));
                     line.spans.push(Span::styled(border.vertical_right, style));
                     printer.push_line(line);
@@ -829,7 +844,7 @@ fn get_node(hdl: &Handle, want: &str, state: &mut TreeGenState) -> Option<StyleT
     let node = hdl.deref();
 
     if let NodeData::Element { name, .. } = &node.data {
-        if name.local.as_ref() != want {
+        if name.local.deref() != want {
             return None;
         }
 
@@ -856,7 +871,7 @@ fn table_row(hdl: &Handle, state: &mut TreeGenState) -> Option<TableRow> {
     let node = hdl.deref();
 
     if let NodeData::Element { name, .. } = &node.data {
-        if name.local.as_ref() != "tr" {
+        if name.local.deref() != "tr" {
             return None;
         }
 
@@ -902,7 +917,7 @@ fn lic2t(handles: &[Handle], state: &mut TreeGenState) -> StyleTreeChildren {
 
 fn attrs_to_start(attrs: &[Attribute]) -> Option<usize> {
     for attr in attrs {
-        if attr.name.local.as_ref() != "start" {
+        if attr.name.local.deref() != "start" {
             continue;
         }
 
@@ -966,7 +981,7 @@ fn attrs_to_image(attrs: &[Attribute]) -> Image {
 
 fn attrs_to_href(attrs: &[Attribute]) -> Option<String> {
     for attr in attrs {
-        if attr.name.local.as_ref() != "href" {
+        if attr.name.local.deref() != "href" {
             continue;
         }
 
@@ -1024,7 +1039,7 @@ fn highlight_code<'a>(
 
 fn attrs_to_language(attrs: &[Attribute]) -> Option<String> {
     for attr in attrs {
-        if attr.name.local.as_ref() != "class" {
+        if attr.name.local.deref() != "class" {
             continue;
         }
 
