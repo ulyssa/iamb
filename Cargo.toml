@@ -15,8 +15,9 @@ rust-version = "1.96"
 build = "build.rs"
 
 [features]
-default = ["bundled", "desktop"]
+default = ["bundled", "code-highlight", "desktop"]
 bundled = ["matrix-sdk/bundled-sqlite"]
+code-highlight = ["dep:two-face"]
 desktop = ["dep:notify-rust", "modalkit/clipboard"]
 max_level_warn = ["tracing/max_level_warn"]
 max_level_error = ["tracing/max_level_error"]
@@ -73,6 +74,7 @@ unicode-width = "0.2"
 url = {version = "2.5.8", features = ["serde"]}
 percent-encoding = "2.3.2"
 xdg = "3.0.0"
+two-face = { version = "0.5.3", default-features = false, features = ["syntect-fancy"], optional = true }
 
 [dependencies.comrak]
 version = "1.2.0"

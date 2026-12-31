@@ -147,6 +147,39 @@ Specifying this object will replace the upstream defaults and possibly lead to u
 Possible keys and their effect are documented at:
 .br
 .Lk https://docs.rs/matrix-sdk/latest/matrix_sdk/media/struct.MediaRetentionPolicy.html#fields
+.It Sy code_highlight
+Defines whether or not code blocks that specify a language
+(for example, ones written in Markdown as
+.Ql ```rust )
+are syntax highlighted.
+Inline code and code blocks without a recognized language are shown as before.
+Token colours are drawn on top of the
+.Sy code_block
+theme style, keeping its background.
+Defaults to
+.Sy true .
+This has no effect when iamb is built without the
+.Sy code-highlight
+crate feature.
+.It Sy code_highlight_theme
+The colour scheme used by
+.Sy code_highlight .
+Possible values include
+.Dq Sy Monokai Extended
+(the default),
+.Dq Sy base16-ocean.dark ,
+.Dq Sy Dracula ,
+.Dq Sy gruvbox-dark ,
+.Dq Sy Nord ,
+.Dq Sy OneHalfDark ,
+.Dq Sy Solarized (dark) ,
+.Dq Sy Solarized (light)
+and
+.Dq Sy GitHub .
+Most themes use 24-bit colour; the
+.Dq Sy ansi
+theme instead uses the terminal's own palette.
+An unknown name is reported when loading the configuration, together with the full list.
 .It Sy date_format
 A strftime format string for the date separator between messages from different days.
 See
