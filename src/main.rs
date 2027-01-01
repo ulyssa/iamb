@@ -328,7 +328,7 @@ impl Application {
             let screen = Screen::new(store)
                 .show_dialog(dialogstr)
                 .show_mode(modestr)
-                .borders(true)
+                .borders(!theme.windows.hide_borders)
                 .border_style(theme.windows.border)
                 .border_style_focused(theme.windows.border_focused)
                 .border_type(theme.windows.border_line)

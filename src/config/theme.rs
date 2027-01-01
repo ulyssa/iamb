@@ -992,6 +992,9 @@ struct ThemeWindows {
     default: Stylable,
 
     #[serde(default)]
+    hide_borders: bool,
+
+    #[serde(default)]
     border: LineStylable,
 
     #[serde(default)]
@@ -1005,6 +1008,7 @@ impl ThemeWindows {
     fn merge(self, other: Self) -> Self {
         Self {
             default: self.default.merge(other.default),
+            hide_borders: self.hide_borders || other.hide_borders,
             border: self.border.merge(other.border),
             border_focused: self.border_focused.merge(other.border_focused),
             title: self.title.merge(other.title),
@@ -1022,6 +1026,7 @@ impl ThemeWindows {
 
         ThemeWindowsValues {
             default,
+            hide_borders: self.hide_borders,
             border,
             border_line,
             border_focused,
@@ -1034,6 +1039,7 @@ impl ThemeWindows {
 #[derive(Clone, Debug, Default)]
 pub struct ThemeWindowsValues {
     pub default: Style,
+    pub hide_borders: bool,
     pub border: Style,
     pub border_line: BorderType,
     pub border_focused: Style,
