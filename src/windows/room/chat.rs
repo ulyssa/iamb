@@ -1406,23 +1406,28 @@ impl StatefulWidget for Chat<'_> {
             state.room().encryption_state(),
             theme,
         );
+        let room_name = if let Some(fmt) = &settings.tunables.room_in_prompt_format && !state.room().is_dm() {
+            fmt.replace("%r", &state.room().name().unwrap_or_else(|| "unknown".to_string()))
+        } else {
+            "".to_string()
+        };
         let input_prompt = settings.tunables.input_prompt.as_deref();
         let prompt = match (self.focused, encryption_indicator, input_prompt) {
             // User has both encryption indicator and custom prompt, combine them:
-            (false, Some(i), Some(p)) => Line::from(crate::util::space(i.width() + p.width())),
-            (true, Some(i), Some(p)) => Line::from(vec![i, Span::from(p)]),
+            (false, Some(i), Some(p)) => Line::from(crate::util::space(room_name.width() + i.width() + p.width())),
+            (true, Some(i), Some(p)) => Line::from(vec![Span::from(room_name), i, Span::from(p)]),
 
             // User has custom prompt, use that:
-            (false, None, Some(p)) => Line::from(crate::util::space(p.width())),
-            (true, None, Some(p)) => Line::from(p),
+            (false, None, Some(p)) => Line::from(crate::util::space(room_name.width() + p.width())),
+            (true, None, Some(p)) => Line::from(vec![Span::from(room_name), Span::from(p)]),
 
             // User has encryption indicator, use that as prompt:
-            (false, Some(i), None) => Line::from(crate::util::space(i.width())),
-            (true, Some(i), None) => Line::from(i),
+            (false, Some(i), None) => Line::from(crate::util::space(room_name.width() + i.width())),
+            (true, Some(i), None) => Line::from(vec![Span::from(room_name), Span::from(i)]),
 
             // User has no encryption indicator, no custom prompt, so show "> ":
-            (false, None, None) => Line::from(crate::util::space(2)),
-            (true, None, None) => Line::from("> "),
+            (false, None, None) => Line::from(crate::util::space(room_name.width() + 2)),
+            (true, None, None) => Line::from(vec![Span::from(room_name), Span::from("> ")]),
         };
 
         let tbox = TextBox::new().style(msgbar_style).prompt(if msgbar_readonly {

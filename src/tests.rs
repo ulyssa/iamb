@@ -165,6 +165,7 @@ pub fn mock_tunables() -> TunableValues {
         default_room: None,
         default_via: Default::default(),
         encryption: Encryption::default().values(),
+        room_in_prompt_format: None,
         input_prompt: None,
         log_level: "warn".into(),
         max_log_files: 7,
